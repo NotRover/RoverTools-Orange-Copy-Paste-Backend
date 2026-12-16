@@ -166,7 +166,8 @@ async def list_devices(
     user_id: str = Depends(get_current_user_only),
 ):
     """List all registered devices for the current user, with a presence
-    snapshot (`online`) resolved from Redis at request time.
+    snapshot (`online`) and, while online, the last keepalive round trip
+    (`rtt_ms`), both resolved from Redis at request time.
 
     Requires: Bearer token (Supabase JWT).
     """
@@ -176,6 +177,9 @@ async def list_devices(
         item = schemas.DeviceOut.model_validate(d)
         try:
             item.online = bool(await redis.exists(rt.presence_key(user_id, str(d.id))))
+            if item.online:
+                raw = await redis.get(rt.rtt_key(user_id, str(d.id)))
+                item.rtt_ms = int(raw) if raw is not None else None
         except RedisError:
             # Same trade as the member list: the device list is on the account
             # screen's critical path, and every field but this one comes from

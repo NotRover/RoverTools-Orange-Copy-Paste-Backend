@@ -73,6 +73,10 @@ class DeviceOut(BaseModel):
     # still flow over WS `device:online`/`device:offline`; this seeds the UI so
     # devices don't all render offline until the next event happens to arrive.
     online: bool = False
+    # The device's last keepalive round trip to this server, in ms, timed by the
+    # server. Null while offline, and until its first pong after connecting
+    # (keepalives only go out on a quiet socket, so that can take a while).
+    rtt_ms: int | None = None
 
     model_config = {"from_attributes": True}
 

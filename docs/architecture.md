@@ -820,7 +820,10 @@ POST   /api/v1/auth/devices
        Returns: 201 { device_id }     -- store and send back as X-Device-Id
 
 GET    /api/v1/auth/devices
-       Returns: [{ id, device_name, platform, app_version, last_seen_at }]
+       Returns: [{ id, device_name, platform, app_version, last_seen_at, fingerprint,
+                   online, rtt_ms }]
+       -- online: presence snapshot (section 8.2). rtt_ms: that device's last keepalive
+          round trip in ms, timed by the server; null while offline or not yet timed
 
 DELETE /api/v1/auth/devices/{device_id}         -- X-Umk-Proof; soft-revoke; clears wrapped_umk
        Also drops the device's cached check, publishes device:revoked on the user's
@@ -1841,6 +1844,11 @@ still get the event.
   **immediately**.
 - **Heartbeat** - server pings every 25 s; any client message/`pong` refreshes the
   presence TTL.
+- **Round trip** - the server times each ping against the `pong` that answers it and
+  stores the ms in `SET presence_rtt:{uid}:{did} EX 300`, its own key so the "1" that
+  connect and `ack` rewrite cannot wipe it. Pings only go out on a socket quiet for 25 s,
+  so on a busy socket the figure can be minutes old. It is the device-to-server link,
+  never device-to-device. Clients need no change: the existing `pong` is enough.
 - **Crash backstop** - a socket that dies without a clean close leaves its presence
   key to expire. The maintenance sweeper ([section 10](#10-background-maintenance)) then
   emits `device:offline`. The instant path is primary, and the sweep is a safety net,
