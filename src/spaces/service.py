@@ -197,6 +197,8 @@ async def _space_to_out(
         invite_code=s.invite_code,
         invite_expires_at=s.invite_expires_at,
         share_history=s.share_history,
+        icon=s.icon,
+        color=s.color,
         created_at=s.created_at,
         members=members,
         my_wrapped_space_keys=mine.wrapped_space_keys if mine else None,
@@ -211,11 +213,13 @@ async def _space_to_out(
 
 async def update_space(
     db: AsyncSession, space_id: uuid.UUID, requesting_user_id: str, req: UpdateSpaceRequest
-) -> tuple[Space, bool]:
-    """Change a space's owner-only settings: history policy, approval policy.
+) -> tuple[Space, bool, bool]:
+    """Change a space's owner-only settings: history policy, approval policy,
+    and its tile (icon and colour).
 
-    Returns the space and whether this call opened the back catalogue, which the
-    caller uses to decide whether members need to be told to go and fetch it.
+    Returns the space, whether this call opened the back catalogue, and whether
+    the tile changed. The caller uses those to decide what members need to be
+    told: to go and fetch older entries, or to redraw the space.
 
     Both fields are optional and applied independently, so a client can flip one
     without having to restate the other and risk clobbering it.
@@ -237,6 +241,13 @@ async def update_space(
         s.members_can_approve = req.members_can_approve
     if req.share_history is not None:
         s.share_history = req.share_history
+    before = (s.icon, s.color)
+    # "" clears back to the client's automatic pick.
+    if req.icon is not None:
+        s.icon = req.icon or None
+    if req.color is not None:
+        s.color = req.color or None
+    restyled = (s.icon, s.color) != before
     # Whether a floor actually comes off, not whether the flag changed: only then
     # does anyone have older entries to go and fetch. Read first so the answer is
     # a plain list rather than a driver-specific row count.
@@ -259,7 +270,7 @@ async def update_space(
     opened = bool(floored)
     await db.commit()
     await db.refresh(s)
-    return s, opened
+    return s, opened, restyled
 
 
 async def add_membership(

@@ -46,6 +46,11 @@ class Space(Base):
     members_can_approve: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    # Owner's choice of the space's tile, shown to every member. Keys from the
+    # client's own icon and colour sets, never values; NULL means the client's
+    # automatic pick. Not secret: the tile says no more than the name does.
+    icon: Mapped[str | None] = mapped_column(Text, nullable=True)
+    color: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 

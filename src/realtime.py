@@ -690,6 +690,15 @@ async def publish_space_history_opened(redis: Redis, space_id: str) -> None:
     await publish(redis, f"space:{space_id}", "space:history_opened", {"space_id": space_id})
 
 
+async def publish_space_updated(redis: Redis, space_id: str) -> None:
+    """The owner changed what the space looks like (its icon or colour).
+
+    Carries only the id: members re-read the space, which is where the values
+    live, so there is one shape for them and no second copy in the event.
+    """
+    await publish(redis, f"space:{space_id}", "space:updated", {"space_id": space_id})
+
+
 
 async def publish_user_presence(redis: Redis, space_channels: list[str], user_id: str, online: bool) -> None:
     """Tell a user's spaces that they came online or went fully offline.

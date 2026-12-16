@@ -122,19 +122,22 @@ async def update_space(
 ):
     """Change a space's owner-only settings (owner action).
 
-    Two independent switches: whether joiners see the back catalogue, and
-    whether members may approve join requests or only the owner. Both are
-    optional, so setting one never clobbers the other.
+    Independent fields: whether joiners see the back catalogue, whether members
+    may approve join requests or only the owner, and the space's tile (icon and
+    colour). All are optional, so setting one never clobbers another.
 
     Requires: Bearer token + X-Device-Id header.
     Emits `space:history_opened` when the change gave members access to entries
     from before they joined - their pull cursor is past those rows, so nothing
-    would fetch them otherwise.
+    would fetch them otherwise. Emits `space:updated` when the tile changed, so
+    every member redraws the space.
     """
     user_id, _ = current
-    _, opened = await service.update_space(db, space_id, user_id, body)
+    _, opened, restyled = await service.update_space(db, space_id, user_id, body)
     if opened:
         await rt.publish_space_history_opened(redis, str(space_id))
+    if restyled:
+        await rt.publish_space_updated(redis, str(space_id))
     return await service.get_space(db, redis, space_id, user_id)
 
 
