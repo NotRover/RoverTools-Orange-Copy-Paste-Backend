@@ -125,7 +125,7 @@ src/
 migrations/                     # Alembic
 ├── env.py
 ├── script.py.mako
-└── versions/                   # Revisions through 0020
+└── versions/                   # Revisions through 0021
 tests/                          # pytest, one module per domain (test_auth, test_sync, etc.)
 caddy/                          # Caddyfile (reverse proxy + TLS)
 deploy/                         # On-box build-and-deploy, polled by a systemd timer
@@ -475,6 +475,8 @@ CREATE TABLE spaces (
     invite_expires_at BIGINT,
     share_history     BOOLEAN NOT NULL DEFAULT true,  -- may later joiners read older entries?
     members_can_approve BOOLEAN NOT NULL DEFAULT false, -- may members decide join requests?
+    icon              TEXT,       -- owner's tile icon: a key from the client's set; NULL = automatic (0021)
+    color             TEXT,       -- owner's tile colour: a key from the client's set; NULL = automatic (0021)
     key_fingerprint    TEXT,     -- truncated hash of the newest Space Key (section 7.4)
     rekey_requested_at BIGINT,   -- set when a departure demands a new key (section 7.4)
     created_at        BIGINT NOT NULL
@@ -1040,9 +1042,12 @@ POST   /api/v1/spaces/{space_id}/join-requests/{request_id}/approve   -> 204
        Handed to add_membership, so the joiner can read immediately. 409 if the request
        was already decided.
 POST   /api/v1/spaces/{space_id}/join-requests/{request_id}/decline   -> 204
-PATCH  /api/v1/spaces/{space_id}         Body: { share_history?, members_can_approve? }
-       Owner only. Both fields optional and applied independently, so setting one
-       cannot clobber the other.
+PATCH  /api/v1/spaces/{space_id}         Body: { share_history?, members_can_approve?, icon?, color? }
+       Owner only. Every field optional and applied independently, so setting one
+       cannot clobber another. `icon` and `color` are keys matching
+       ^[a-z0-9_]{0,32}$ (else 422); "" clears back to NULL. The server checks the
+       shape only: the client owns the sets, and a client that does not know a key
+       shows its automatic pick. A change to either emits `space:updated`.
 DELETE /api/v1/spaces/{space_id}/members/{member_user_id}
        Owner removes a member, or a member removes themselves. 400 if the target is
        the owner (delete the space instead). Leaving a space you are not in is a 204
@@ -1091,6 +1096,7 @@ DELETE /api/v1/spaces/{space_id}/comments/{comment_id}   -> 204
 {
   "id": "...", "owner_id": "...", "name": "...",
   "invite_code": "KX7Q2M4X", "invite_expires_at": 1234567, "share_history": true,
+  "icon": "rocket", "color": "violet",   // owner's tile; null = the client's automatic pick
   "created_at": 1234567,
   "members_can_approve": false,   // the owner's choice about who answers a knock
   "i_can_approve": true,          // derived by service.may_approve -- the one definition
@@ -1303,6 +1309,7 @@ created a space mid-connection is moved onto its channel either way.
 { "event": "space:join_decided",   "payload": { "space_id": "...", "status": "approved|declined" } }
 { "event": "space:comment",        "payload": { "space_id": "...", "action": "created", "id": "...", "client_id": "...", "entry_type": "clipboard|note", "author_id": "...", "encrypted_body": "...", "wrapped_key": "...", "created_at": 1234567 } }   // action "deleted" carries { space_id, action, id, client_id, entry_type, author_id, deleted_by }
 { "event": "space:history_opened", "payload": { "space_id": "..." } }   // space: channel; owner opened the back catalogue, go re-pull older rows
+{ "event": "space:updated",        "payload": { "space_id": "..." } }   // space: channel; owner changed the icon or colour, re-read the space
 { "event": "announcement:new",     "payload": { "id": "...", "kind": "...", "title": "...", "body": "...", "data": {}, "created_at": 1234567, "expires_at": 1234567 } }   // one user's channel or broadcast
 { "event": "invite:received",      "payload": { ...InviteOut } }
 { "event": "invite:updated",       "payload": { "invite_id": "...", "status": "accepted|declined|revoked", "space_id": "..." } }

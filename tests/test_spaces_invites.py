@@ -1414,3 +1414,68 @@ async def test_an_unverified_address_cannot_accept_an_addressed_invite(client: A
     )
     assert refused.status_code == 403, refused.text
     assert refused.json()["detail"] == "email_unverified"
+
+
+# ── Appearance ──────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_owner_sets_the_tile_and_members_see_it(client: AsyncClient):
+    owner = await make_user(client, "look1-owner@example.com")
+    created = await create_space(client, owner)
+    sid = created["space_id"]
+    member = await make_user(client, "look1-member@example.com")
+    await join(client, member, created, owner)
+
+    resp = await client.patch(
+        f"/api/v1/spaces/{sid}", json={"icon": "rocket", "color": "violet"}, headers=clean(owner)
+    )
+    assert resp.status_code == 200, resp.text
+    assert (resp.json()["icon"], resp.json()["color"]) == ("rocket", "violet")
+
+    seen = await client.get(f"/api/v1/spaces/{sid}", headers=clean(member))
+    assert (seen.json()["icon"], seen.json()["color"]) == ("rocket", "violet")
+
+
+@pytest.mark.asyncio
+async def test_setting_the_icon_leaves_the_color_alone(client: AsyncClient):
+    owner = await make_user(client, "look2-owner@example.com")
+    sid = (await create_space(client, owner))["space_id"]
+    await client.patch(f"/api/v1/spaces/{sid}", json={"color": "teal"}, headers=clean(owner))
+
+    resp = await client.patch(f"/api/v1/spaces/{sid}", json={"icon": "coffee"}, headers=clean(owner))
+    assert (resp.json()["icon"], resp.json()["color"]) == ("coffee", "teal")
+
+
+@pytest.mark.asyncio
+async def test_empty_goes_back_to_the_automatic_tile(client: AsyncClient):
+    owner = await make_user(client, "look3-owner@example.com")
+    sid = (await create_space(client, owner))["space_id"]
+    await client.patch(f"/api/v1/spaces/{sid}", json={"icon": "coffee", "color": "teal"}, headers=clean(owner))
+
+    resp = await client.patch(f"/api/v1/spaces/{sid}", json={"icon": "", "color": ""}, headers=clean(owner))
+    assert (resp.json()["icon"], resp.json()["color"]) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_only_owner_can_change_the_tile(client: AsyncClient):
+    owner = await make_user(client, "look4-owner@example.com")
+    created = await create_space(client, owner)
+    member = await make_user(client, "look4-member@example.com")
+    await join(client, member, created, owner)
+
+    resp = await client.patch(
+        f"/api/v1/spaces/{created['space_id']}", json={"icon": "rocket"}, headers=clean(member)
+    )
+    assert resp.status_code == 403, resp.text
+
+
+@pytest.mark.asyncio
+async def test_a_tile_key_must_be_a_plain_slug(client: AsyncClient):
+    owner = await make_user(client, "look5-owner@example.com")
+    sid = (await create_space(client, owner))["space_id"]
+
+    resp = await client.patch(
+        f"/api/v1/spaces/{sid}", json={"color": "#ff0000"}, headers=clean(owner)
+    )
+    assert resp.status_code == 422, resp.text

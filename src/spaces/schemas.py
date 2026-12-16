@@ -14,6 +14,11 @@ MAX_WRAPPED_KEYRING_BYTES = 16384
 # ── Space ─────────────────────────────────────────────────────────────────────
 
 
+# A key from a client's icon or colour set: lowercase, digits and underscores,
+# or empty to clear.
+APPEARANCE_KEY = r"^[a-z0-9_]{0,32}$"
+
+
 class CreateSpaceRequest(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     # May members who join later read entries pushed before they joined?
@@ -31,6 +36,12 @@ class UpdateSpaceRequest(BaseModel):
     share_history: bool | None = None
     # Owner-only. May any member approve a join request, or only the owner?
     members_can_approve: bool | None = None
+    # Owner-only. The space's tile: a key from the client's icon or colour set.
+    # Omitted leaves it alone; "" goes back to the client's automatic pick. The
+    # server checks the shape only, so a client can add icons without a deploy,
+    # and a client that does not know a key shows its automatic pick instead.
+    icon: str | None = Field(default=None, pattern=APPEARANCE_KEY)
+    color: str | None = Field(default=None, pattern=APPEARANCE_KEY)
 
 
 class CreateSpaceResponse(BaseModel):
@@ -67,6 +78,9 @@ class SpaceOut(BaseModel):
     invite_code: str | None
     invite_expires_at: int | None
     share_history: bool = True
+    # The owner's choice of tile; None means the client picks one.
+    icon: str | None = None
+    color: str | None = None
     created_at: int
     members: list[MemberOut] = Field(default_factory=list)
     # The *requesting* member's own wrapped keyring, so a client can recover it
