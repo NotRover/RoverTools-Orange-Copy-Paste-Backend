@@ -84,6 +84,15 @@ def presence_key(user_id: str, device_id: str) -> str:
     return f"presence:{user_id}:{device_id}"
 
 
+def rtt_key(user_id: str, device_id: str) -> str:
+    """The device's last keepalive round trip in ms, as the server timed it.
+
+    Its own key rather than the presence key's value, because presence is
+    rewritten to "1" on every connect and every `ack`, which would wipe it.
+    Same TTL, so a device that goes quiet loses both together."""
+    return f"presence_rtt:{user_id}:{device_id}"
+
+
 def devices_set_key(user_id: str) -> str:
     return f"user:{user_id}:devices"
 
@@ -840,6 +849,9 @@ async def _serve(websocket: WebSocket, redis: Redis, user_id: str, device_id: st
     await publish_user_presence(redis, _space_channels(channels), user_id, True)
 
     last_resubscribe = 0.0
+    # When the outstanding keepalive went out; the matching pong times the
+    # round trip. Monotonic, so a clock step cannot produce a negative figure.
+    ping_sent_at: float | None = None
     try:
         while True:
             try:
@@ -855,6 +867,10 @@ async def _serve(websocket: WebSocket, redis: Redis, user_id: str, device_id: st
                 if msg.get("event") in ("pong", "ack"):
                     try:
                         await _assert_presence(redis, user_id, device_id)
+                        if msg.get("event") == "pong" and ping_sent_at is not None:
+                            rtt_ms = round((time.monotonic() - ping_sent_at) * 1000)
+                            ping_sent_at = None
+                            await redis.set(rtt_key(user_id, device_id), rtt_ms, ex=PRESENCE_TTL)
                     except RedisError as exc:
                         # `except (WebSocketDisconnect, RuntimeError)` below does
                         # not catch this, so one blip used to break the loop and
@@ -877,6 +893,7 @@ async def _serve(websocket: WebSocket, redis: Redis, user_id: str, device_id: st
                     await _rebind(websocket, await _resolve_channels(user_id))
             except asyncio.TimeoutError:
                 await websocket.send_json({"event": "ping", "payload": {"server_ts": _now_ms()}})
+                ping_sent_at = time.monotonic()
             except KeyError:
                 # A binary frame, which `receive_text` cannot read. Ignored like
                 # any other message this protocol does not define.

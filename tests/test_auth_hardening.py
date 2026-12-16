@@ -340,6 +340,66 @@ def test_ws_first_message_auth_ok(ws_app):
         ws.send_json({"event": "pong"})
 
 
+def test_ws_pong_records_the_round_trip(ws_app, monkeypatch):
+    """The server times its own keepalive: ping out, pong back, ms stored."""
+    tc, known = ws_app
+    redis = FakeRedis(decode_responses=True)
+    # The server's event loop owns this Redis, so the test reads what was
+    # written as it is written rather than querying it from another loop.
+    written: dict[str, object] = {}
+    real_set = redis.set
+
+    async def recording_set(key, value, *args, **kwargs):
+        written[key] = value
+        return await real_set(key, value, *args, **kwargs)
+
+    async def pool():
+        return redis
+
+    monkeypatch.setattr(redis, "set", recording_set)
+
+    monkeypatch.setattr(realtime, "get_redis_pool", pool)
+    monkeypatch.setattr(realtime, "PING_INTERVAL", 0.05)
+    user_id, device_id = _register(known)
+
+    def next_ping(ws):
+        while ws.receive_json().get("event") != "ping":
+            pass
+
+    with tc.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "auth", "token": make_token(user_id), "device_id": device_id})
+        assert ws.receive_json() == {"type": "auth_ok"}
+        next_ping(ws)
+        ws.send_json({"event": "pong"})
+        # The next ping only goes out once the loop is idle again, so the pong
+        # above has been handled by the time it arrives.
+        next_ping(ws)
+
+    rtt = written.get(realtime.rtt_key(user_id, device_id))
+    assert rtt is not None and 0 <= int(rtt) < 5000
+
+
+async def test_device_list_carries_rtt_only_while_online(client: AsyncClient, fake_redis: FakeRedis):
+    user_id, token, device_id = await _user(client)
+
+    async def listed() -> dict:
+        resp = await client.get("/api/v1/auth/devices", headers=_auth(token))
+        assert resp.status_code == 200
+        return next(d for d in resp.json() if d["id"] == device_id)
+
+    # Online, no keepalive timed yet.
+    await fake_redis.set(realtime.presence_key(user_id, device_id), "1")
+    assert (await listed())["rtt_ms"] is None
+
+    await fake_redis.set(realtime.rtt_key(user_id, device_id), 84)
+    assert (await listed())["rtt_ms"] == 84
+
+    # Gone offline: a leftover figure is not reported.
+    await fake_redis.delete(realtime.presence_key(user_id, device_id))
+    gone = await listed()
+    assert gone["online"] is False and gone["rtt_ms"] is None
+
+
 @pytest.mark.parametrize(
     "message",
     [
