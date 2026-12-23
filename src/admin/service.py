@@ -1,28 +1,36 @@
-"""Admin service — aggregate stats and user management.
-
-Account identity (email, verification, ban state) lives in Supabase Auth, so
-those operations delegate to the Supabase Admin API. This DB owns profiles,
-devices, entries, blobs, and per-user quota.
+"""Totals for the whole service, and erasing one account. Everything else an admin does
+to an account is in `users.py`.
 """
 
+import logging
 import uuid
 from typing import Awaitable, cast
 
-from fastapi import HTTPException, status
 from redis.asyncio import Redis
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src import supabase_admin
-from src.admin.schemas import StatsResponse, UserAdminDetail, UserAdminSummary, UserListResponse
+from src import realtime, supabase_admin
+from src.accounts.models import AccountOverride
+from src.admin.schemas_v1 import StatsResponse
+from src.announcements.models import Announcement
 from src.auth.models import Device, Profile
 from src.blobs.models import Blob
-from src.config import settings
-from src.sync.models import SyncEntry
+from src.user_settings.models import UserSettings
+from src.spaces.models import (
+    Space,
+    SpaceComment,
+    SpaceEntryRemoval,
+    SpaceInvite,
+    SpaceJoinRequest,
+    SpaceMembership,
+)
+from src.spaces.service import require_rekey
+from src.sync.models import SyncCursor, SyncEntry
+from src.tracing.models import SyncAction, SyncDelivery
+from src.keys.models import AccountKeys
 
-
-def _supabase_configured() -> bool:
-    return bool(settings.supabase_url and settings.supabase_service_role_key)
+logger = logging.getLogger(__name__)
 
 
 # ── Stats ─────────────────────────────────────────────────────────────────────
@@ -74,100 +82,79 @@ async def get_stats(db: AsyncSession, redis: Redis) -> StatsResponse:
     )
 
 
-# ── User management ───────────────────────────────────────────────────────────
+# ── Erasing an account ────────────────────────────────────────────────────────
 
 
-async def _counts(db: AsyncSession, uid: uuid.UUID) -> tuple[int, int, int]:
-    device_count = (await db.scalar(select(func.count()).select_from(Device).where(Device.user_id == uid))) or 0
-    entry_count = (await db.scalar(select(func.count()).select_from(SyncEntry).where(SyncEntry.user_id == uid))) or 0
-    used = (
-        await db.scalar(
-            select(func.coalesce(func.sum(Blob.size_bytes), 0)).where(Blob.user_id == uid, Blob.confirmed.is_(True))
+async def delete_user(db: AsyncSession, redis: Redis, user_id: uuid.UUID) -> None:
+    """Delete everything an account owns here, then its Supabase login.
+
+    Order matters. Entries point at devices and spaces point at their owner, so
+    both go before the profile; deleting the profile first is what used to fail for
+    anybody who had ever synced. One transaction, so a failure leaves the account
+    whole. Safe to run again: if only the Supabase call failed, the second run finds
+    no profile and goes straight to it.
+
+    Spaces the account owns close, because nobody else can manage them. In spaces it
+    only joined, its items go and the owner's app is told to replace the Space Key.
+    """
+    supabase_admin.require_config()  # refuse now, not after the data has gone
+    owned = (await db.scalars(select(Space).where(Space.owner_id == user_id))).all()
+    owned_ids = {s.id for s in owned}
+    joined = (
+        await db.scalars(
+            select(Space)
+            .join(SpaceMembership, SpaceMembership.space_id == Space.id)
+            .where(SpaceMembership.user_id == user_id, Space.owner_id != user_id)
         )
-    ) or 0
-    return device_count, entry_count, used
-
-
-async def list_users(db: AsyncSession, offset: int = 0, limit: int = 50, search: str | None = None) -> UserListResponse:
-    base = select(Profile)
-    if search:
-        base = base.where(Profile.display_name.ilike(f"%{search}%"))
-
-    total = (await db.scalar(select(func.count()).select_from(base.subquery()))) or 0
-    profiles = (await db.scalars(base.order_by(Profile.created_at.desc()).offset(offset).limit(limit))).all()
-
-    summaries: list[UserAdminSummary] = []
-    for p in profiles:
-        device_count, entry_count, used = await _counts(db, p.id)
-        summaries.append(
-            UserAdminSummary(
-                id=p.id,
-                display_name=p.display_name,
-                blob_bytes_used=used,
-                blob_bytes_quota=p.blob_bytes_quota,
-                device_count=device_count,
-                entry_count=entry_count,
-                created_at=p.created_at,
+    ).all()
+    # Read now: the rows are gone by the time their members are told.
+    audience = (
+        await db.execute(
+            select(SpaceMembership.space_id, SpaceMembership.user_id).where(
+                SpaceMembership.space_id.in_(owned_ids), SpaceMembership.user_id != user_id
             )
         )
-    return UserListResponse(users=summaries, total=total, offset=offset, limit=limit)
+    ).all()
 
+    await db.execute(delete(SpaceMembership).where(SpaceMembership.user_id == user_id))
+    for space in joined:
+        await require_rekey(db, space)
+    await db.flush()
 
-async def get_user(db: AsyncSession, user_id: uuid.UUID) -> UserAdminDetail:
-    p = await db.scalar(select(Profile).where(Profile.id == user_id))
-    if not p:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-
-    device_count, entry_count, used = await _counts(db, p.id)
-
-    # Enrich with Supabase account state when the admin API is configured.
-    email: str | None = None
-    email_verified: bool | None = None
-    banned: bool | None = None
-    if _supabase_configured():
-        su = await supabase_admin.get_user(str(user_id))
-        if su:
-            email = su.get("email")
-            email_verified = bool(su.get("email_confirmed_at"))
-            banned = bool(su.get("banned_until"))
-
-    return UserAdminDetail(
-        id=p.id,
-        display_name=p.display_name,
-        blob_bytes_used=used,
-        blob_bytes_quota=p.blob_bytes_quota,
-        device_count=device_count,
-        entry_count=entry_count,
-        created_at=p.created_at,
-        identity_pubkey=p.identity_pubkey,
-        updated_at=p.updated_at,
-        email=email,
-        email_verified=email_verified,
-        banned=banned,
+    # blobs outlive the profile: unconfirming them hands each R2 object to the
+    # hourly reaper, which needs the row to find it.
+    await db.execute(update(Blob).where(Blob.user_id == user_id).values(confirmed=False))
+    for stmt in (
+        delete(SyncEntry).where(SyncEntry.user_id == user_id),
+        delete(SyncAction).where(SyncAction.user_id == user_id),
+        delete(SyncDelivery).where(SyncDelivery.user_id == user_id),
+        delete(SyncCursor).where(SyncCursor.user_id == user_id),
+        delete(AccountOverride).where(AccountOverride.user_id == user_id),
+        delete(AccountKeys).where(AccountKeys.user_id == user_id),
+        delete(UserSettings).where(UserSettings.user_id == user_id),
+        delete(SpaceComment).where(SpaceComment.author_id == user_id),
+        delete(SpaceEntryRemoval).where(
+            or_(SpaceEntryRemoval.author_id == user_id, SpaceEntryRemoval.space_id.in_(owned_ids))
+        ),
+        delete(SpaceJoinRequest).where(SpaceJoinRequest.user_id == user_id),
+        delete(SpaceInvite).where(
+            or_(SpaceInvite.inviter_id == user_id, SpaceInvite.invitee_user_id == user_id)
+        ),
+        delete(Announcement).where(Announcement.user_id == user_id),
+        # Memberships, invites, requests and comments of these spaces cascade.
+        delete(Space).where(Space.owner_id == user_id),
+        delete(Device).where(Device.user_id == user_id),
+        delete(Profile).where(Profile.id == user_id),
+    ):
+        await db.execute(stmt)
+    await db.commit()
+    logger.info(
+        "account deleted",
+        extra={"fields": {"user_id": str(user_id), "spaces_closed": len(owned), "spaces_left": len(joined)}},
     )
 
-
-async def update_quota(db: AsyncSession, user_id: uuid.UUID, quota_bytes: int) -> None:
-    p = await db.scalar(select(Profile).where(Profile.id == user_id))
-    if not p:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    p.blob_bytes_quota = quota_bytes
-    await db.commit()
-
-
-async def set_suspended(user_id: uuid.UUID, suspend: bool) -> None:
-    """Account suspension is owned by Supabase Auth — ban/unban the user there."""
-    await supabase_admin.set_banned(str(user_id), suspend)
-
-
-async def delete_user(db: AsyncSession, user_id: uuid.UUID) -> None:
-    """Delete app-side data (profile cascades to devices) and the Supabase user."""
-    # blobs.user_id has no ON DELETE, so the rows have to go first - and their
-    # R2 objects with them, or a deleted account leaves its images in the
-    # bucket forever. Unconfirming hands both jobs to the hourly reaper.
-    await db.execute(update(Blob).where(Blob.user_id == user_id).values(confirmed=False))
-    p = await db.scalar(select(Profile).where(Profile.id == user_id))
-    if p:
-        await db.delete(p)
-    await db.commit()
+    for space_id, member_id in audience:
+        await realtime.publish_membership_changed_to_user(redis, str(member_id), str(space_id), "deleted")
+    for space in joined:
+        await realtime.publish_space_membership_changed(redis, str(space.id), "left", str(user_id))
     await supabase_admin.delete_user(str(user_id))

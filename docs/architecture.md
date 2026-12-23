@@ -70,62 +70,82 @@ through what each one does.
 ```filetree
 src/
 ├── main.py                     # App composition, router mounting, OpenAPI tags
+├── api/v1.py                   # The routes in API v1; a breaking v2 gets its own file
 ├── version.py                  # Single source for API/service versions + route prefixes
 ├── config.py                   # Env-driven settings
 ├── database.py                 # SQLAlchemy async engine + session
 ├── redis_client.py             # Redis connection (pub/sub + presence)
 ├── dependencies.py             # Shared JWT verification + X-Device-Id extraction
-├── middleware.py               # Security headers + X-API-Version
+├── middleware.py               # Security headers, X-API-Version, X-Request-Id, request metrics
+├── logs.py                     # JSON log lines with an allowlist of fields
+├── metrics.py                  # Prometheus counters and stage timings
+├── operating_settings.py       # Settings an operator can change while the service runs
 ├── limiter.py                  # slowapi rate limiting
 ├── background.py               # In-process jobs under a Postgres advisory lock
 ├── email.py                    # Transactional email via FastAPI BackgroundTasks
+├── signed_objects.py           # Reads and checks the signed objects of encryption format 3
 ├── supabase_admin.py           # Supabase admin (service-role) calls
 ├── realtime.py                 # WebSocket endpoint, in-process hub, Redis fan-out, presence
 ├── auth/                       # Profiles, devices, public-key registration, bootstrap
-│   ├── router.py               # HTTP routes
+│   ├── router_v1.py            # HTTP routes
 │   ├── service.py              # Domain logic
 │   ├── models.py               # ORM models
-│   ├── schemas.py              # Pydantic request/response shapes
+│   ├── schemas_v1.py           # Pydantic request/response shapes
 │   └── tokens.py               # Supabase token verification (verify only, never sign)
-├── sync/                       # Push/pull/cursor, last-write-wins
-│   ├── router.py
+├── accounts/                   # Plans, per-account limits, GET /account
+├── tracing/                    # Action log, delivery receipts, the shared event catalogue
+├── keys/                       # An account's identity, pins and sealed settings (format 3)
+│   ├── router_v1.py
 │   ├── service.py
-│   ├── models.py               # sync_entries, sync_cursors
-│   └── schemas.py
-├── settings/                   # Encrypted settings blob
-│   ├── router.py
+│   ├── models.py               # account_keys
+│   └── schemas_v1.py
+├── sync/                       # Push/pull/cursor
+│   ├── sql.py                  # The sync_push and next_change_ts database functions
+│   ├── router_v1.py
+│   ├── service.py
+│   ├── models.py               # sync_entries, sync_cursors, sync_clock
+│   └── schemas_v1.py
+├── user_settings/              # Encrypted settings blob
+│   ├── router_v1.py
 │   ├── service.py
 │   ├── models.py
-│   └── schemas.py
+│   └── schemas_v1.py
 ├── spaces/                     # Spaces, invites, and space-key distribution
-│   ├── router.py
+│   ├── router_v1.py
 │   ├── service.py
-│   ├── invites.py              # Invite create/accept/revoke
+│   ├── invites.py              # What an invite is and how it ends
+│   ├── invites_router_v1.py    # Invite routes
 │   ├── join_requests.py        # Join request, owner approval, key wrap
+│   ├── member_lists.py         # Signed member lists and their key wraps (format 3)
 │   ├── models.py
-│   └── schemas.py
+│   └── schemas_v1.py
 ├── blobs/                      # Presigned upload/download + quota
-│   ├── router.py
+│   ├── router_v1.py
 │   ├── service.py
 │   ├── s3.py                   # S3/R2 presign
 │   ├── models.py
-│   └── schemas.py
+│   └── schemas_v1.py
 ├── announcements/              # Server-authored messages to users
-│   ├── router.py
+│   ├── router_v1.py
 │   ├── service.py
 │   ├── models.py
-│   └── schemas.py
-├── admin/                      # Internal stats/ops
-│   ├── router.py
+│   └── schemas_v1.py
+├── admin/                      # Admin API: users, plans, settings, admins, audit, stats
+│   ├── access.py               # Who gets in, with which role
+│   ├── panel_v1.py             # Routes for users, plans, settings, traces, admins, audit
+│   ├── users.py                # What an admin can do to an account
+│   ├── grant.py                # Command that makes the first admin
+│   ├── router_v1.py            # Stats, email, announcements
+│   ├── router.py               # Probes and discovery, which have no version
 │   ├── service.py
-│   └── schemas.py
+│   └── schemas_v1.py
 └── web/                        # Human-facing HTML pages
     ├── router.py
     └── templates/              # shell.html, join.html, email_*.html
 migrations/                     # Alembic
 ├── env.py
 ├── script.py.mako
-└── versions/                   # Revisions through 0021
+└── versions/                   # Revisions through 0025
 tests/                          # pytest, one module per domain (test_auth, test_sync, etc.)
 caddy/                          # Caddyfile (reverse proxy + TLS)
 deploy/                         # On-box build-and-deploy, polled by a systemd timer
@@ -182,7 +202,7 @@ The backend never issues tokens; it only **verifies** the Supabase JWT on protec
 
 Owns `sync_entries` (clipboard + notes) and per-device `sync_cursors`.
 
-- Delta push (batches of new/mutated entries) with last-write-wins + tombstones.
+- Delta push (batches of new/mutated entries) with conflict checks + tombstones.
 - Delta pull since a cursor, covering the caller's own entries **plus** anything
   shared into a space they belong to (subject to that membership's history floor).
 - Publishes `sync:entry` to Redis after a write - once to the author's `user:` channel
@@ -191,7 +211,7 @@ Owns `sync_entries` (clipboard + notes) and per-device `sync_cursors`.
 - Carries two server-visible routing/key columns it never interprets:
   `space_ids` (fan-out targets) and `wrapped_keys` (the per-entry CEK envelope, [section 7.2](#72-content-encryption---the-per-entry-cek-envelope)).
 
-### 2.3 Settings (`src/settings/`)
+### 2.3 Settings (`src/user_settings/`)
 
 One encrypted blob per user (`user_settings`). A PUT that names the blob it was merged
 from (`base_updated_at`) is written only over that blob; a PUT without it is
@@ -248,10 +268,10 @@ A **space** is the single sharing primitive: a named, persistent, realtime room 
 entries are encrypted under a Space Key the server never sees. There is no space *type*,
 no member cap, and no server-side scope. See [section 15](#15-spaces-design).
 
-- **Spaces** (`router.py` / `service.py` / `models.py` / `schemas.py`) - create, list,
+- **Spaces** (`router_v1.py` / `service.py` / `models.py` / `schemas_v1.py`) - create, list,
   get, join by invite code, remove member / leave, delete, and per-member Space Key
   distribution.
-- **Addressed invites** (`invites.py`) - one persistent row per (space, invitee email)
+- **Addressed invites** (`invites.py`, `invites_router_v1.py`) - one persistent row per (space, invitee email)
   with accept / decline / revoke and live `invite:*` events, alongside the bearer
   invite code. Mounted separately under `/api/v1/invites`. An invite can carry the
   Space Key wrapped for the invitee, which the accept moves onto the new membership.
@@ -267,15 +287,15 @@ pub/sub bridge, the publish helpers, and device presence. See [section 8](#8-rea
 
 ### 2.7 Admin (`src/admin/`)
 
-Ops-only, gated by `X-Admin-Key` (disabled -> 503 if `ADMIN_API_KEY` unset), except
-the public `/internal/healthz`.
+The API an admin panel is built on, plus the public `/internal/healthz`. Who gets in,
+and the routes: [section 5.7](#57-internal-routes).
 
 - Health, Prometheus metrics, JSON stats (counts from our tables; online-device
   count from Redis presence; storage computed on demand).
-- User management over `profiles` (list/detail/quota). **Account state**
-  (email, verification, suspension/ban, deletion) is owned by Supabase and delegated
-  to the Supabase Admin API (`src/supabase_admin.py`); those calls require
-  `SUPABASE_SERVICE_ROLE_KEY`.
+- Users, plans, operating settings, the action log, admins, and the audit log.
+- Suspension and scheduled deletion are columns on `profiles`, so every request sees
+  them. The Supabase account is banned or deleted too, through the Admin API
+  (`src/supabase_admin.py`), which needs `SUPABASE_SERVICE_ROLE_KEY`.
 
 ### 2.8 Web pages (`src/web/`)
 
@@ -381,6 +401,9 @@ CREATE TABLE profiles (
 
 Storage used is **not** stored - it is computed on demand from confirmed blobs.
 
+Migration 0024 adds `plan_key`, `plan_until`, `suspended_at`, `suspended_reason` and
+`delete_after`. The limits an account gets come from [section 6.3](#63-size-and-row-limits).
+
 ### 4.2 `devices`
 
 ```sql
@@ -395,7 +418,7 @@ CREATE TABLE devices (
     wrapped_umk   TEXT,                    -- AES-GCM(shared_secret, UMK); set by a peer device
     revoked       BOOLEAN NOT NULL DEFAULT false,
     created_at    BIGINT NOT NULL,
-    last_seen_at  BIGINT NOT NULL
+    last_seen_at  BIGINT NOT NULL          -- last request, exact to about an hour
 );
 CREATE INDEX idx_devices_user_id ON devices(user_id);
 ```
@@ -424,6 +447,11 @@ CREATE TABLE sync_entries (
     wrapped_keys       TEXT NOT NULL DEFAULT '{}',     -- CEK envelope; opaque JSON map (section 7.2)
     blob_key           TEXT,               -- object key; NULL for text
     blob_size          BIGINT,
+    trace_id           UUID,               -- the action that last wrote the row (0023)
+    format             SMALLINT NOT NULL DEFAULT 2,    -- 3 = signed (section 7.6), 0025
+    version            BIGINT NOT NULL DEFAULT 0,      -- format 3: from inside the record
+    record             TEXT,               -- format 3: base64 signed record or tombstone
+    shares             JSONB NOT NULL DEFAULT '{}',    -- format 3: { space_id: signed share }
     CONSTRAINT uniq_client_entry UNIQUE (user_id, client_id, entry_type)
 );
 CREATE INDEX idx_sync_entries_user_ts ON sync_entries(user_id, server_ts);
@@ -439,6 +467,8 @@ row whose `space_ids` is empty is a personal entry. A tombstone keeps the
 stored **stripped**, whatever the push carried. The server writes
 `encrypted_content = ''`, sets `encrypted_metadata`, `blob_key` and `blob_size` to NULL,
 and writes `wrapped_keys = '{}'`. A deleted row holds no ciphertext and no key wraps.
+The row itself goes once every device has seen the deletion
+([section 10](#10-background-maintenance)).
 
 ### 4.4 `sync_cursors`
 
@@ -507,9 +537,9 @@ There is no space *type* and no member cap. Per column:
   wrap to check it. The fingerprint gives the newcomer its own check against a wrong key.
 - **`rekey_requested_at`** is the rekey signal. The owner's wrap survives a departure
   ([section 7.4](#74-space-key-distribution-and-rekey)).
-  **Why:** the signal used to be implicit. A departure cleared every member's wrap, and
-  a client that saw an empty wrap while holding keys knew to mint. That destroyed the
-  owner's own recovery path, so the flag now carries the request instead.
+  **Why:** the signal used to be implicit. A departure cleared the wraps, and a client
+  that saw an empty wrap while holding keys knew to mint. That took away the only copy a
+  member had after a restart, so the flag now carries the request instead.
 
 ### 4.7 `space_memberships`
 
@@ -734,6 +764,31 @@ id to act on. After `expires_at` the row stops being served (null means it never
 
 ---
 
+### 4.14 Settings, plans, admins and the action log
+
+| Table | Holds | From |
+|---|---|---|
+| `sync_clock` | One row, the last `server_ts` given out ([section 6.1](#61-change-order-and-conflicts)) | 0023 |
+| `sync_actions` | One row per save, delete, unshare or takedown: ids, space ids, result, reason, size, timings | 0023 |
+| `sync_deliveries` | What each receiving device did with an action: applied, skipped or rejected, and why | 0023 |
+| `operating_settings` | Settings changed from the admin API, by key ([section 5.12](#512-operating-settings)) | 0024 |
+| `plans` | Plan key, name and limits | 0024 |
+| `account_overrides` | One limit for one account, with a reason and an optional end | 0024 |
+| `admin_users` | Named admins: Supabase user id, name, role | 0024 |
+| `admin_audit` | What each admin changed or looked at, with the values before and after | 0024 |
+| `account_keys` | Format 3 keys, pins, settings and marker of an account ([section 7.6](#76-encryption-format-3)) | 0025 |
+| `space_member_lists` | Every signed member list of a space | 0025 |
+
+The action log holds ids, counts, times and codes only. The codes and field names are in
+[`src/tracing/catalogue.json`](../src/tracing/catalogue.json), and the app's copy is
+checked against it by a test. Old rows are deleted after `trace_action_days` and
+`trace_delivery_days`. A database trigger refuses updates and deletes on `admin_audit`.
+
+Format 3 also adds columns to existing tables: `spaces.list_revision` and
+`spaces.key_number`; `ring_wrap`, `ring_key_number` and `approval` on
+`space_memberships` and `space_invites`; `space_entry_removals.removal`; and
+`space_comments.format`.
+
 ## 5. API Design
 
 ### Conventions
@@ -750,9 +805,14 @@ id to act on. After `expires_at` the row stops being served (null means it never
   | `400` | header missing, or not a UUID |
   | `403 {"detail": "device_unknown"}` | no such device, or it belongs to another account |
   | `401 {"detail": "device_revoked"}` | the device was revoked; the client signs itself out |
+  | `403 {"detail": "account_suspended"}` | an admin suspended the account, or it is waiting to be deleted; the client stops syncing and keeps its history |
+  | `426 {"detail": "app_too_old"}` | `X-App-Version` is below the `min_app_version` setting, or missing while one is set |
 
   A passing check is cached in Redis for 60 s under `dev:{sub}:{device_id}`;
   revoking the device deletes that key, so the refusal is immediate.
+- App version: `X-App-Version: 1.4.0`, optional while `min_app_version` is empty.
+- Request id: every response carries `X-Request-Id`, which is also on that request's log
+  lines.
 - UMK proof: `X-Umk-Proof: <base64 of 32 bytes>` on the routes that change key
   material. Rule, trust-on-first-use and the reset exception: [section 7.1](#71-user-master-key-umk---envelope-model).
 - Rate limits: `429` with `Retry-After` when called too often. Limits are per verified
@@ -769,15 +829,28 @@ Source of truth: `src/version.py` (`API_VERSION`, `SERVICE_VERSION`).
 - **Product API is versioned** in the path: client-facing under `/api/v1`, admin
   under `/internal/v1`. `API_VERSION` bumps (`v2`, ...) only on a
   backwards-incompatible contract change; `v1` and `v2` run side by side during a
-  migration window.
+  migration window. The files that define the
+  API carry its version: `router_v1.py` holds routes, `schemas_v1.py` what they take and
+  return, and `src/api/v1.py` lists them all. A breaking change adds a `_v2` file beside
+  the old one. Services and models are shared by every version.
+- **What each API version changed**, newest first. A new version adds a row here, and its
+  `src/api/vN.py` opens with the same list.
+
+  | API | What it changes from the one before | Served since |
+  |---|---|---|
+  | `v1` | The first version. Everything so far was added to it without breaking an app. | the first release |
+
+- **The encryption format has its own number**, stored with each item. What format 3 changes
+  from format 2 is in [section 7.6](#76-encryption-format-3).
 - **Infra probes are intentionally unversioned**: `/internal/healthz` and
   `/internal/metrics`. Load balancers and Prometheus hardcode these paths and must
   not track a version on each bump. The discovery route
   `/.well-known/orange-copy-paste.json` is unversioned for the same reason: the app
   fetches it before it knows which version the server speaks
   ([section 5.10](#510-discovery-route-unversioned-no-auth)).
-- **`SERVICE_VERSION`** (semver, e.g. `2.0.0`) is the deployable build version and
-  the OpenAPI `version`; it changes freely per release without implying a contract break.
+- **`SERVICE_VERSION`** (semver) is the deployable build version and the OpenAPI
+  `version`; it changes freely per release without implying a contract break. What each
+  release changed is in [`changelog/`](../changelog/README.md).
 - Every HTTP response carries an **`X-API-Version`** header (= `API_VERSION`).
 - **Live schema:** Swagger UI at `/api/docs`, ReDoc at `/api/redoc`, raw spec at
   `/api/openapi.json`. All three are **off unless `DOCS_ENABLED=true`**, and answer 404
@@ -862,10 +935,28 @@ POST   /api/v1/auth/devices/{device_id}/key-wrap   -- X-Umk-Proof
 POST /api/v1/sync/push
      Body: { entries: [{ client_id, entry_type, kind?, encrypted_content,
              encrypted_metadata?, created_at, updated_at, pinned, deleted_at?,
-             blob_key?, blob_size?, space_ids?, wrapped_keys? }] }
+             blob_key?, blob_size?, space_ids?, wrapped_keys?,
+             trace_id?, base_ts?, ms?,
+             format?, record?, shares?, removals? }] }
      Returns: { accepted: [{ client_id, server_id, server_ts }],
-                conflicts: [{ client_id, reason: 'stale_update' | 'not_your_entry'
-                              | 'entry_too_large' | 'account_full' }] }
+                conflicts: [{ client_id, reason, current? }] }
+     trace_id  - names the action from capture to every receiving device. The server
+                 makes one when it is missing. ms - capture to send, for timings.
+     base_ts   - the server_ts of the version this edit was made on. When the stored row
+                 is newer, the entry is refused as newer_version and `current` holds the
+                 stored row, so the client can merge and send again. Without it the older
+                 rule applies: stale_update by updated_at. A format 3 entry names the
+                 version it follows in its record; there base_ts only counts when the
+                 stored row is format 2, which has no version.
+     format, record, shares, removals - section 7.6.
+     reason is one of:
+       stale_update | newer_version   the stored row is newer
+       not_your_entry                 another account wrote it
+       entry_too_large | account_full
+       newer_format                   a format 2 write onto a format 3 row, by an account
+                                      that has moved to format 3, or while
+                                      accept_v2_writes is off
+       stale_space_key                a share made with a Space Key that was replaced
      At most `max_push_batch` entries per call (422 beyond it, before any work).
      space_ids  — fan-out targets; default [], at most 32. wrapped_keys — the CEK
      envelope as a JSON string, default "{}", at most 8 KB. Both are stored verbatim
@@ -880,12 +971,20 @@ POST /api/v1/sync/push
        detail "not_a_member"  an entry adds a space the caller is not a current
                               member of (or that does not exist), on insert or update
        detail "invalid_blob"  an entry names a blob_key that is not the caller's own
-                              confirmed blob
+                              uploaded file. A file that is uploaded but not confirmed
+                              is confirmed here, so confirm-upload is optional.
+       detail "bad_object: ..."   a format 3 entry that does not match its signed record
+       detail "unsigned_removal"  a format 3 item leaves a space without a signed removal
      A batch is one transaction under a per-account advisory lock, so two concurrent
      pushes from one account cannot both pass the row limit.
 
-GET  /api/v1/sync/pull?after_ts=<ts>&limit=200&entry_type=all|clipboard|note
-     Returns: { entries: [...], removals: [...], next_cursor: <ts | null> }
+GET  /api/v1/sync/pull?after_ts=<ts>&limit=200&entry_type=all|clipboard|note&max_format=2
+     Returns: { entries: [...], removals: [...], next_cursor: <ts | null>,
+                removals_incomplete: <bool> }
+     max_format 3 asks for format 3 rows too. Without it they are left out.
+     removals_incomplete is true when after_ts is older than the removal records kept
+     (90 days). Items may have been withdrawn or deleted without a trace since. Pull
+     again from 0 and drop every item that was synced and does not come back.
      Each entry echoes space_ids + wrapped_keys. Rows come from the caller's own
      user_id OR any space they belong to, per-membership history floor applied.
      On a row another account wrote, both are trimmed to the caller's view:
@@ -908,6 +1007,16 @@ GET  /api/v1/sync/pull?after_ts=<ts>&limit=200&entry_type=all|clipboard|note
 
 POST /api/v1/sync/cursor        Body: { last_server_ts }
 
+POST /api/v1/sync/receipts      Body: { receipts: [{ trace_id, result, reason?, age_ms }] }
+     What this device did with items it received. At most 200. 204. Codes come from the
+     catalogue (section 4.14); anything else is 422, so no text can reach the log.
+GET  /api/v1/sync/actions?item_id=&before=&limit=50
+     Returns: { actions: [...], next_before }   the caller's own actions, newest first
+GET  /api/v1/sync/traces/{trace_id}
+     Returns: { action, devices: [{ device_id, device_name, state, reason, ms }],
+                others: { reached, applied, rejected } }
+     One of the caller's own actions. Other people's devices are counts only.
+
 GET  /api/v1/sync/breakdown
      Returns: { clipboard, notes, total, text, image, file, html }
      Live-row counts for the caller's own account, from one GROUP BY over
@@ -920,6 +1029,9 @@ GET  /api/v1/sync/breakdown
      bar, which splits URL / document / folder out of content the server cannot read.
 ```
 
+The whole push runs in one database call, `sync_push()` (`src/sync/sql.py`): checks,
+writes, removal records and the action log commit together.
+
 There is no `GET /sync/status` and no delete route. The cursor is client-held and
 advanced with `POST /sync/cursor`, and a delete is a push with `deleted_at` set.
 
@@ -930,7 +1042,7 @@ Clients collapse the two into one item with the wrong attribution (client
 `orange-copy-paste-clipboard-app-rust/docs/bugfix-history.md` #8). The rule:
 
 - **What is refused.** Push refuses to write a row for a `client_id` another account
-  already holds in a space this push adds (`_belongs_to_someone_else`). An update can add
+  already holds in a space this push adds. An update can add
   a space too, so the check runs on insert and on the update path, for the spaces the
   update adds.
 - **Why the server enforces it.** It is the rare rule the server *can* enforce without
@@ -944,7 +1056,7 @@ Clients collapse the two into one item with the wrong attribution (client
 - **"Remove from my devices" uses the gap.** A member deletes a *received* entry off their
   own devices, without touching the space, by pushing a tombstone for the received
   `client_id` with **empty `space_ids`**. That is a self-owned row under the deleter's
-  account that overlaps no space, so `_belongs_to_someone_else` permits it and fan-out
+  account that overlaps no space, so the push is accepted and fan-out
   reaches only `user:{deleter}`. The author's row is untouched and every other member
   keeps their copy. The deleter's other devices apply it through a self-hide path in the
   client's merge: they recognise a self-authored, space-less tombstone for an entry they
@@ -954,9 +1066,10 @@ Clients collapse the two into one item with the wrong attribution (client
 
 **Only members write into a space.** `space_ids` decides fan-out and who can pull the
 row. The server therefore refuses, as a whole with 422 `not_a_member`, a push that adds
-a space the caller is not a current member of. Only *added* spaces are checked: a space
-already on the row may stay there. That lets an author who has since left or been
-removed still push the tombstone for what they shared.
+a space the caller is not a current member of. In format 2 only *added* spaces are
+checked: a space already on the row may stay there. That lets an author who has since left or been
+removed still push the tombstone for what they shared. In format 3 only a deletion
+may name a space the author has left.
 
 ### 5.3 Settings Routes
 
@@ -999,6 +1112,7 @@ hands it the blob that won, to merge into and PUT again. Of two PUTs that carry 
 POST /api/v1/blobs/request-upload
      Body: { mime_type, size_bytes, checksum }
      Returns: { blob_key, presigned_put_url, expires_in_seconds }
+     413 "file_too_large" above the max_blob_bytes setting.
      422 if size_bytes is not 1 .. 5 MB, if mime_type is not one of image/png,
      image/jpeg, image/jpg, image/webp, image/gif, image/bmp, application/zip,
      application/octet-stream, or if checksum is not 64 hex characters (SHA-256).
@@ -1074,8 +1188,10 @@ POST   /api/v1/spaces/{space_id}/keys    -- any member holding the keyring
        wrapped_keyrings. Stored verbatim on the membership, alongside
        wrapped_by = the caller. The owner may write any row. Anyone else may only fill
        a gap: a row that already holds a wrap, and the owner's row always, is skipped
-       without error. key_fingerprint is honoured from the space
-       owner only, and clears rekey_requested_at once every member holds a wrap.
+       without error. key_fingerprint names the newest key sent. From the owner it is
+       stored. If it replaces another key, every other member's wrap and every wrap on
+       an invite is dropped first, and rekey_requested_at is cleared. From a member it
+       is only compared: if the owner has replaced that key, nothing is written.
        space:rekey is published only to members actually written.
 POST   /api/v1/spaces/{space_id}/comments   Returns: 201 CommentOut   -- any member
        Body: { client_id, entry_type?: "clipboard", encrypted_body, wrapped_key }
@@ -1170,9 +1286,10 @@ expiry (72 h) is judged at read/accept time, no sweeper.
 POST   /api/v1/spaces/{id}/invites   Body: { email }   -- owner only, requires X-Device-Id
        Returns: 201 { id, space_id, space_name, inviter_id, inviter_name,
                       invitee_email, status, created_at, expires_at,
-                      invitee_identity_pubkey, has_space_key }
-       The last two are returned to the inviter only, so it can pre-wrap the keyring;
-       the copy published to the invitee omits both.
+                      invitee_identity_pubkey, invitee_user_id, has_space_key }
+       The last three are returned to the inviter only, so it can pre-wrap the keyring;
+       the copy published to the invitee omits them. invitee_user_id is for format 3 and
+       is null until the invitee has a format 3 identity.
        400 if it's the caller's own email; 409 if already a member.
        An address with no account gets the same 201 and the same fields as one with
        an account (invitee_identity_pubkey is then null, as it is for an account that
@@ -1237,20 +1354,44 @@ Split into **unversioned infra probes** and the **versioned admin API** (see [se
 GET  /internal/healthz     Returns: { status, db, redis }   -- public, response_model=HealthResponse
 GET  /internal/metrics     Prometheus text (X-Admin-Key)     -- excluded from OpenAPI (text/plain)
 
--- Versioned admin API (require X-Admin-Key)
-GET  /internal/v1/stats       JSON aggregate
-GET  /internal/v1/admin/users?offset=&limit=&search=<display_name>
-GET  /internal/v1/admin/users/{user_id}      -- enriched with email/verified/banned when Supabase admin is configured
-PATCH /internal/v1/admin/users/{user_id}/quota   Body: { blob_bytes_quota }
-POST  /internal/v1/admin/users/{user_id}/suspend Body: { suspend: bool }   -- delegates to Supabase (ban/unban)
-DELETE /internal/v1/admin/users/{user_id}        -- deletes profile (cascade) + Supabase user
-GET  /internal/v1/admin/email       Returns: provider, configured, email_from, *_set flags -- no secret
-POST /internal/v1/admin/email/test  Body: { to }  Returns: { sent, provider, error? }
-POST   /internal/v1/admin/announcements        -- post to one user or everyone (section 16)
-DELETE /internal/v1/admin/announcements/{id}   -- stop serving it
+-- Versioned admin API, under /internal/v1. The role is the least one that may call it.
+view     GET  /admin/me                         { name, role }
+view     GET  /admin/users?search=&offset=&limit=
+view     GET  /admin/users/{id}                 one account, its devices, limits and plan
+support  POST /admin/users/{id}/suspend         { reason }   closes live connections now
+support  POST /admin/users/{id}/restore         { reason }
+support  POST /admin/users/{id}/sign-out        { device_id?, reason }
+support  POST /admin/users/{id}/resend-confirmation
+support  PUT  /admin/users/{id}/limits/{key}    { value, expires_at?, reason }
+support  POST /admin/users/{id}/limits/{key}/clear   { reason }
+operate  PUT  /admin/users/{id}/plan            { plan, until?, reason }
+view     GET  /admin/users/{id}/deletion        what deleting it would remove
+operate  POST /admin/users/{id}/deletion        { reason }   closes now, erases later
+operate  POST /admin/users/{id}/deletion/cancel { reason }
+view     GET  /admin/plans        operate  PUT /admin/plans/{key}
+view     GET  /admin/settings     operate  PUT /admin/settings/{key}   { value, reason }
+view     GET  /admin/actions                    the action log, filtered
+view     GET  /admin/traces/{trace_id}          one action and every device it reached
+view     GET  /admin/health/sync?hours=24       save-to-delivery times, refusals by reason
+view     GET  /admin/admins       operate  PUT /admin/admins/{user_id}
+operate  POST /admin/admins/{user_id}/remove    { reason }
+view     GET  /admin/audit?target=
+view     GET  /stats
+view     GET  /admin/email        operate  POST /admin/email/test      { to }
+operate  POST /admin/announcements              DELETE /admin/announcements/{id}  (section 16)
 ```
 
-Every admin-key route is limited per client IP. Ten wrong keys from one IP lock that IP
+**Who gets in.** A named admin sends a Supabase access token. The token must come from a
+two-factor sign-in (`aal2`), and the account must be in `admin_users`. The shared
+`X-Admin-Key` still works for scripts. Once a named admin exists the key can only read.
+Every change, and every look at one account or trace, is written to `admin_audit` with the
+admin's name. How to make the first admin: `docs/DEPLOY.md`.
+
+**Deleting an account** closes it at once and erases it after `account_delete_days`, so a
+mistake can be undone. The hourly job then deletes the Supabase user, the rows and the
+files.
+
+Every admin route is limited per client IP. Ten failed attempts from one IP lock that IP
 out (`429`) for 15 minutes, and the key is compared in constant time. In production
 Caddy answers `404` for every `/internal/*` path except `/internal/healthz`, so the
 admin API and `/internal/metrics` are reachable only from inside the box (see
@@ -1265,7 +1406,8 @@ returns the real error. Neither returns a key or a password.
 Metrics: `orange_users_total`, `orange_devices_total`, `orange_devices_active_total`,
 `orange_devices_online`, `orange_sync_entries_total`, `orange_sync_entries_deleted_total`,
 `orange_blobs_total`, `orange_blobs_confirmed_total`, `orange_storage_bytes_used`,
-`orange_redis_memory_bytes`, `orange_realtime_events_dropped_total`.
+`orange_redis_memory_bytes`, `orange_realtime_events_dropped_total`. Request, push, stage-time
+and refusal metrics are defined in `src/metrics.py`.
 
 ### 5.8 WebSocket Event Protocol
 
@@ -1274,7 +1416,8 @@ from the URL, where proxies and access logs would keep them; a `?token=` query i
 ignored.
 
 1. The server accepts the upgrade and waits up to 10 s for the first text frame:
-   `{"type": "auth", "token": "<supabase access token>", "device_id": "<uuid>"}`.
+   `{"type": "auth", "token": "<supabase access token>", "device_id": "<uuid>"}`, plus
+   optional `max_format` (3 to be sent format 3 items) and `app_version`.
 2. The token must verify ([section 9](#9-auth-flow)) and the device must exist, belong
    to `sub` and not be revoked.
 3. The server answers `{"type": "auth_ok"}`, and only then subscribes the socket.
@@ -1284,7 +1427,7 @@ Close codes:
 | Code | Means | Client action |
 |---|---|---|
 | `4401` | Handshake failed or timed out, the token expired, or the device was revoked. Nothing else is sent before it. | Refresh the token and reconnect; after `device:revoked`, sign out instead. |
-| `4429` | The user already holds 8 sockets on this replica. | Close a socket you no longer need. |
+| `4429` | The user already holds `max_sockets_per_user` sockets on this replica. | Close a socket you no longer need. |
 | `1011` | The socket stopped reading and was dropped (see `_broadcast_local`). | Reconnect and pull. |
 
 A socket is closed with `4401` when its token's `exp` passes, so a long-lived socket
@@ -1305,7 +1448,7 @@ created a space mid-connection is moved onto its channel either way.
 { "event": "device:offline", "payload": { "device_id": "..." } }
 { "event": "device:revoked", "payload": { "device_id": "..." } }   // user: channel; the named device signs out, then its sockets are closed with 4401
 { "event": "user:presence",  "payload": { "user_id": "...", "online": true } }   // space: channels
-{ "event": "space:entry_removed", "payload": { "space_id": "...", "client_id": "...", "entry_type": "clipboard|note", "author_id": "...", "removed_by": "..." } }
+{ "event": "space:entry_removed", "payload": { "space_id": "...", "client_id": "...", "entry_type": "clipboard|note", "author_id": "...", "removed_by": "...", "trace_id": "...", "removal": "<signed, format 3>" } }
 { "event": "space:membership_changed", "payload": { "space_id": "...", "action": "joined|left|deleted", "user_id": "..." } }
 { "event": "space:rekey",  "payload": { "space_id": "...", "wrapped_space_keys": "[...]" } }
 { "event": "space:join_requested", "payload": { "space_id": "...", "request_id": "...", "user_id": "..." } }
@@ -1317,6 +1460,12 @@ created a space mid-connection is moved onto its channel either way.
 { "event": "invite:received",      "payload": { ...InviteOut } }
 { "event": "invite:updated",       "payload": { "invite_id": "...", "status": "accepted|declined|revoked", "space_id": "..." } }
 { "event": "settings:updated",     "payload": { "updated_at": 1234567 } }
+{ "event": "sync:catch_up",        "payload": {} }   // some events were missed; pull after a random 0 to 2 s
+{ "event": "config:changed",       "payload": {} }   // settings or limits changed; read GET /account again
+{ "event": "account:closed",       "payload": {} }   // suspended or being deleted; stop syncing, keep local history
+{ "event": "keys:pins_changed",     "payload": {} }  // own devices; read the pins again
+{ "event": "keys:settings_changed", "payload": {} }  // own devices; read the format 3 settings again
+{ "event": "space:chain_changed",  "payload": { "space_id": "...", "revision": 7 } }   // new member list or key wrap; read the chain
 { "event": "ping",         "payload": { "server_ts": 1234567 } }
 ```
 
@@ -1396,7 +1545,8 @@ and reads nothing out of it. See [section 2.8](#28-web-pages-srcweb).
 
 ```
 GET /.well-known/orange-copy-paste.json
-Returns: { api_version, service_version, supabase_url, supabase_anon_key, reset_page_url }
+Returns: { api_version, service_version, supabase_url, supabase_anon_key, reset_page_url,
+           settings: { <public setting>: <value> } }
 ```
 
 A desktop app pointed at a self-hosted server reads its settings from this route, given
@@ -1407,17 +1557,64 @@ as not provided. The route touches neither Postgres nor Redis, so it answers whi
 are down. The response carries `Cache-Control: no-store`, so a proxy never serves a
 stale key. Tagged `ops`, `response_model=DiscoveryResponse`.
 
+### 5.11 Account and Key Routes  (require `X-Device-Id`)
+
+```
+GET  /api/v1/account
+     Returns the plan and the public settings, with this account's own limits applied.
+
+-- Encryption format 3 (section 7.6). 403 "v3_disabled" while v3_enabled is off.
+GET  /api/v1/account/keys              { bundle, marker, pins_revision, settings_revision }
+PUT  /api/v1/account/keys/bundle       { bundle }     needs X-Umk-Proof; 409 identity_exists
+PUT  /api/v1/account/keys/marker       { marker }     first one stays
+GET, PUT /api/v1/account/keys/pins     { pins }       409 pins_changed
+GET, PUT /api/v1/account/keys/settings { settings }   409 settings_changed
+POST /api/v1/identities/lookup         { user_ids }   Returns [{ user_id, bundle }]
+     An id with no format 3 identity is left out.
+GET  /api/v1/spaces/{id}/chain?after_revision=0
+     Returns { lists, next_after, ring_wrap, approvals: [{ user_id, approval }], waiting }
+POST /api/v1/spaces/{id}/chain         { member_list, wraps: [{ user_id, ring_wrap }] }
+     Owner only. 409 list_changed | members_changed.
+POST /api/v1/spaces/{id}/wraps         { wraps }      any listed member; fills gaps only
+POST /api/v1/spaces/{id}/entries/{client_id}/remove?entry_type=   { removal }
+PUT  /api/v1/invites/{id}/admission    { approval, ring_wrap }    inviter only
+POST /api/v1/spaces/{id}/join-requests/{rid}/approve  also takes admission: { approval, ring_wrap }
+```
+
+### 5.12 Operating Settings
+
+`REGISTRY` in [`src/operating_settings.py`](../src/operating_settings.py) lists every setting with
+its range and meaning. A value comes from the first of these that has one:
+
+1. the environment, which also locks the setting in the admin API,
+2. `operating_settings`, written by the admin API,
+3. the default in the code.
+
+A change reaches every process through Redis at once, and connected apps through
+`config:changed`. A process that missed it rereads the table within 30 s. Secrets and
+addresses are in the environment only. Security rules such as key derivation strength are
+fixed in the app and can never be settings, because a server that could change them could
+switch them off.
+
 ---
 
 ## 6. Sync Strategy
 
-### 6.1 Server-Timestamped Last-Write-Wins
+### 6.1 Change Order and Conflicts
 
-- Server assigns a millisecond `server_ts` on every accepted write; it is the sync
-  cursor.
-- Conflict on `(user_id, client_id, entry_type)`: last writer wins. A push with an
-  `updated_at` not newer than the stored row is rejected as `stale_update`.
-- Tombstone wins: an incoming delete beats a concurrent live update.
+- `server_ts` is the change number and the sync cursor. It looks like a time in
+  milliseconds and rises with every write, but it is not a plain clock reading.
+  `next_change_ts()` takes it from the single `sync_clock` row, which stays locked until
+  the write commits. **Why:** two saves reading the clock themselves can commit in the
+  other order. A device pulling between them moves its cursor past the later one and never
+  sees it.
+- Conflict on `(user_id, client_id, entry_type)`: with `base_ts`, an edit made on an older
+  version is refused as `newer_version` with the stored row, and the client merges. From a
+  client that does not send it, the older rule stands: `updated_at` not newer than the
+  stored row is `stale_update`.
+- A format 2 delete is taken over any live version, whatever it was based on. In format 3 a
+  delete names the version it follows, like any other write. What a client does with an
+  unsent edit of an item deleted elsewhere is its own rule.
 
 ### 6.2 Push / Pull
 
@@ -1443,11 +1640,10 @@ pushed while this device was offline would never arrive at all, because live fan
 the only other delivery path. The history floor is applied per membership, since the
 same caller may have full history in one space and post-join-only in another.
 
-`server_ts` is assigned per accepted entry from wall-clock milliseconds, so a batch does
-not share one timestamp. Cursor comparisons are strict (`>`) on pull, and the cursor
+Each accepted entry gets its own `server_ts`. Cursor comparisons are strict (`>`) on pull, and the cursor
 write only moves forward (`POST /sync/cursor` ignores a lower value).
 
-Two rows can still share a `server_ts` (two accounts, one millisecond). A strict `>`
+Rows written before migration 0023 can share a `server_ts`. A strict `>`
 cursor would step over the second if a page ended between them. So both streams order
 by `(server_ts, id)`, and a page never ends partway through one `server_ts`. A page cut
 inside a run is trimmed back to the last complete timestamp. A page whose rows all share
@@ -1455,9 +1651,12 @@ one timestamp is extended to return every row at it. The cursor stays a plain in
 
 ### 6.3 Size and Row Limits
 
-Four settings in `src/config.py` set five ceilings; the tombstone cap is derived from the
-live-row cap. The entry-size and row caps are enforced in `push_entries`, the batch cap by
-the request schema (`src/sync/schemas.py`), and the request-size cap in middleware, in
+Four settings set five ceilings; the tombstone cap is derived from the live-row cap. Row and
+storage limits are per account: an unexpired override first, then the plan, then the
+setting. A plan that ended keeps its limits for `plan_grace_days`. An account over a lowered
+limit keeps everything it has and cannot add more. The entry-size and row caps are enforced
+in `sync_push()`, the batch cap by
+the request schema (`src/sync/schemas_v1.py`), and the request-size cap in middleware, in
 front of all of them.
 
 | Setting | Default | Refusal |
@@ -1556,15 +1755,13 @@ read sign-in traffic had the same shortcut.
   stores the envelope via `PUT /auth/umk`.
 - **Return / new device:** the client fetches `wrapped_umk` from `bootstrap`, derives
   the KEK from the entered password, and unwraps. A GCM auth failure = wrong password.
-- **Accounts from before the split** (`Argon2id(password, kdf_salt)` as the KEK, AAD
-  `umk-envelope-v1`, raw password on file with Supabase) migrate on their next sign-in.
-  The migration is client-side and needs no server change. Supabase refuses sign-in with
-  `auth_key`, and the client retries once with the raw password. It opens the envelope
-  with the legacy KEK and re-wraps the same UMK under the new KEK (`PUT /auth/umk`).
-  Only then does it replace the Supabase credential (`PUT /user` with `auth_key`).
-  Envelope first, credential second, so a failure between the two leaves the old
-  sign-in working. An envelope in the old format behind a Google sign-in follows the
-  same path. Nothing is re-encrypted; the UMK does not change.
+- **Accounts from before the split** have an envelope under `Argon2id(password, kdf_salt)`
+  (AAD `umk-envelope-v1`) and the raw password on file with Supabase. The app no longer tries
+  the raw password at sign-in, because a dishonest server could refuse `auth_key` to be
+  handed it. Such an account that never signed in since needs a password reset with its
+  recovery code. The app still opens an old envelope behind a Google sign-in or in a password
+  change. It re-wraps the same UMK (`PUT /auth/umk`) and then replaces the Supabase
+  credential. Nothing is re-encrypted; the UMK does not change.
 
 Decoupling the key from the password means a **password change only re-wraps the
 UMK** (one `PUT /auth/umk`) instead of re-encrypting all data. The server holds only
@@ -1754,26 +1951,26 @@ helped is retried on a backoff. Any keyholder coming online is another chance, a
 space with more than one person, somebody nearly always is.
 
 **Rekey on departure.** When a member is removed or leaves, the server deletes the
-membership, clears `wrapped_space_keys` for every remaining **non-owner** member, and
-sets `spaces.rekey_requested_at`. That is the entire server-side mechanism; the server
-never sees a key. The owner's next reconcile prepends a fresh key and redistributes.
-Entries pushed from then on wrap their CEK under the new key, which the departed member
-never receives. Distribution clears the flag once every remaining member holds a wrap.
+membership and sets `spaces.rekey_requested_at`. That is the entire server-side
+mechanism; the server never sees a key. The owner's next reconcile prepends a fresh key
+and redistributes. Entries pushed from then on wrap their CEK under the new key, which
+the departed member never receives. The new `key_fingerprint` clears the flag.
 
-The owner's own wrap is deliberately left alone. It is the owner's only copy of the
-previous ring if their app restarts before redistributing, and that ring lives nowhere
-but in memory and these wraps.
+Everybody else keeps their wrap of the current key until then, and any of them can hand
+it to a new member. When the new key arrives, the server drops the old wraps, so a member
+the owner's request left out is waiting for the new key and not left with the old one.
+**Why:** a ring lives nowhere but in memory and in these wraps. Clearing them at the
+departure left a member who restarted, or had just joined, unable to read the space until
+the owner's app next ran.
 
 Revocation is **best-effort by construction**, and the edges are real:
 
 - A member who already pulled or received an entry keeps its plaintext locally. A rekey
   changes what they can read *next*, never what they already read.
-- Between the removal and the owner's reconcile, remaining members show
-  `has_space_key = false` but keep decrypting with the ring already in memory. Nothing
-  breaks; the state is transient.
 - A rekey needs the owner online, since only the owner mints. Until then no new key
   exists, and a removed member who still holds the old key could decrypt entries pushed
-  under it.
+  under it. The server no longer sends them any, so they would have to get the
+  ciphertext some other way.
 - A wrap is opened against a public key the *server* returned, unpinned. That is fine
   against a passive server, which is the threat model here. An active malicious server
   could substitute a key it owns. The fingerprint check defends against another member,
@@ -1809,12 +2006,75 @@ space names, invitee emails, and public keys.
 The one plaintext exception is `announcements` ([section 16](#16-announcements)): rows
 the *server itself* wrote, so there was never a plaintext of the user's to protect.
 
+The action log adds, for a limited time, which device sent an item, which devices received
+it, and how long each step took ([section 4.14](#414-settings-plans-admins-and-the-action-log)).
+
 Server never sees: `encrypted_content`, `encrypted_metadata`,
 `user_settings.encrypted_blob`, the UMK, any CEK, or any Space Key. `wrapped_keys` and
 `wrapped_space_keys` pass through as opaque strings. The server stores and echoes them
 without parsing, and holds no private key that could open either. Send filters and
 auto-copy live in the encrypted settings blob, so the server cannot tell why a given
 entry was or was not shared.
+
+### 7.6 Encryption Format 3
+
+Format 3 is called signed sharing. It adds signatures to what sections 7.1 to 7.4 describe, and key wraps that use
+X25519 together with ML-KEM-768. It is off while the `v3_enabled` setting is off. The app
+owns the byte layouts, in
+[`FORMAT.md`](https://github.com/NotRover/RoverTools-Orange-Copy-Paste-App/blob/main/orange-copy-paste-clipboard-app-rust/src-tauri/src/sync/signed_objects/FORMAT.md).
+`src/signed_objects.py` reads them, and is tested on the app's own example objects.
+
+**What format 3 changes from format 2**
+
+| | Format 2 (sections 7.1 to 7.4) | Format 3 |
+|---|---|---|
+| Who wrote an item | The server says so | The author signs it, and every device checks |
+| Who is in a space | The server's member list | A list signed by the owner |
+| Other people's keys | Taken from the server each time | Remembered from the first time. A change is noticed |
+| Handing over a Space Key | X25519 | X-Wing, which is X25519 together with ML-KEM-768, and signed by the sender |
+| Keys for one item | One key for content and metadata | A separate key for content, metadata and file, all from the item's key |
+| What is tied to the content | The item's id | The id, author, type, times, pin and version |
+| Deleting, or removing from a space | A plain request | Signed by the author. The owner can sign a removal from their space |
+| Item order | A push can name the `server_ts` it started from | The version is inside the signed item, so an old copy cannot pass as new |
+
+**What stays the same:** the password, recovery and device envelopes of the master key, one
+random key per item, and AES-256-GCM for content.
+
+| Object | Signed by | Lets a device check without trusting the server |
+|---|---|---|
+| Identity bundle | the account | which public keys belong to an account it pinned |
+| Member list | the space's owner | who is in the space, and which Space Key is current |
+| Approval | the owner, or a member allowed to approve | why somebody is in who is not on the list yet |
+| Item record | the author | who wrote the item, its version, and what is in it |
+| Space share | the author | that the author chose this space |
+| Space removal | the author or the owner | who took the item out |
+
+What the server enforces:
+
+- **One key change at a time.** A new list must be the current revision plus one and carry
+  the hash of the current list. The check and the write happen under a lock on the space,
+  and the key wraps are saved with the list. A second device gets `list_changed`, reads the
+  first one's list, and uses that key.
+- **A member without a wrap is waiting, not an error.** Any member with the key can send it
+  to them. Only the owner can replace a wrap somebody has.
+- **An item must match its record.** Ids, times, pin, sizes and the hashes of both
+  ciphertexts are compared before anything is stored.
+- **Versions, not clocks.** An item's record names the version it follows. Any other
+  version is `newer_version`. Sending the same record again is a retry and succeeds.
+- **Moving is one way.** A format 2 write cannot replace a format 3 row, and an account
+  that stored its marker cannot write format 2 at all.
+
+**How an account moves.** The app does it, after `v3_enabled` is turned on. It reads its own
+format 2 rows, seals each one as format 3, and pushes it with the row's `server_ts` as
+`base_ts`. A row that changed since is refused with `newer_version`, and the app reads it
+again. Items in a space whose owner has no member list yet stay in format 2 until there is
+one. The account marker comes last.
+
+These checks stop broken and forged objects early. They are not what protects a user from
+a dishonest server. The app checks everything again against the keys it pinned.
+
+An account reset deletes the account's keys, pins, settings and marker, because all of them
+belong to the lost master key.
 
 ---
 
@@ -1896,7 +2156,8 @@ Identity is Supabase's; the app layers device + key state on top.
   also requires `iss == {SUPABASE_URL}/auth/v1`, so a token from another project that
   shares a key is refused.
 - **Revocation.** No deny-list: Supabase owns session revocation. To cut off a user
-  immediately, ban them via the admin suspend endpoint (Supabase).
+  immediately, suspend them from the admin API; every route refuses them from the next
+  request.
 
 **A verification failure answers 401 only when a token was actually judged.** Every
 authenticated route can therefore return one of two statuses on failure, and the
@@ -1923,7 +2184,7 @@ the app lifespan and guarded by a **Postgres advisory lock** (`pg_try_advisory_l
 so across N replicas exactly one runs it. If the leader dies, its connection drops, the
 lock releases, and another replica takes over on its next attempt (every 30 s).
 
-Four jobs:
+The jobs:
 
 - **Presence sweep** (every 60 s) - scan `user:*:devices`. For members whose
   `presence:{uid}:{did}` key has expired, `SREM` and publish `device:offline`. When that
@@ -1934,8 +2195,17 @@ Four jobs:
   orphan cleanup deletes them.
 - **Orphan blob cleanup** (hourly) - delete unconfirmed blobs older than 1 h from the
   object store and the `blobs` table.
+- **Account erasure** (hourly) - erase accounts whose `delete_after` has passed.
+- **Action log pruning** (hourly) - delete `sync_actions` and `sync_deliveries` rows past
+  their settings.
 - **Removal-record pruning** (hourly) - delete `space_entry_removals` rows older than
-  90 days. A device offline longer than that keeps its copy of a withdrawn entry.
+  90 days. A device offline longer than that is told by `removals_incomplete`.
+- **Tombstone pruning** (hourly) - delete a deleted entry's row once every device that
+  could hold the entry has a cursor past the deletion. Those are the author's devices and
+  the devices of everyone in the entry's spaces. A device that made no request for 180
+  days is not waited for. When it comes back, `removals_incomplete` tells it to compare
+  what it has with the account. A tombstone that hides somebody else's entry
+  ([section 5.2](#52-sync)) stays for as long as that entry does, or the entry would come back.
 
 Email (space invites) is sent separately via FastAPI `BackgroundTasks`. It is
 best-effort: failures are logged, not surfaced to the request.
@@ -2010,8 +2280,7 @@ subject to their history floor.
 ### 15.4 Leaving, Removal, and Deletion
 
 - `DELETE /spaces/{id}/members/{uid}` - the owner removing a member, or a member removing
-  themselves. Both clear every remaining non-owner member's wrapped keyring and set
-  `spaces.rekey_requested_at`, which is what drives the rekey
+  themselves. Both set `spaces.rekey_requested_at`, which is what drives the rekey
   ([section 7.4](#74-space-key-distribution-and-rekey)). The owner cannot leave their own
   space.
 - `DELETE /spaces/{id}` - owner only. `space:membership_changed` with `action: "deleted"`
@@ -2060,7 +2329,7 @@ current rather than a changelog.
 | Control | Effect |
 |---|---|
 | `expires_at` | The row stops being served after it. A notice about Tuesday's maintenance is worse than useless on Friday, and without a stop date every new device would be told about every window the service ever had. |
-| `POST /internal/v1/admin/announcements` (`X-Admin-Key`) | Posting is an admin act. |
+| `POST /internal/v1/admin/announcements` (role `operate`) | Posting is an admin act. |
 | `DELETE /internal/v1/admin/announcements/{id}` | Stops the row being served. Devices already told keep their copy, since this is the server forgetting rather than a recall. |
 
 ---
@@ -2070,7 +2339,7 @@ current rather than a changelog.
 An at-a-glance audit of the backend's security controls. Each line asserts a control and
 points to its home; the mechanism and any values live there, not here.
 
-- [x] Route auth: user routes require a valid Supabase JWT, `/internal/*` an `X-Admin-Key` ([section 9](#9-auth-flow), `docs/permissions.md`).
+- [x] Route auth: user routes require a valid Supabase JWT, `/internal/*` an admin role ([section 5.7](#57-internal-routes), [section 9](#9-auth-flow), `docs/permissions.md`).
 - [x] Backend verifies, never signs, tokens; algorithm allowlisted, `exp` required ([section 9](#9-auth-flow)).
 - [x] Sessions, refresh, verification, reset, suspension, and deletion are owned by Supabase, not this service ([section 9](#9-auth-flow)).
 - [x] Device and identity private keys never leave the client; the server holds only public keys and opaque wrapped-key blobs ([section 7.1](#71-user-master-key-umk---envelope-model), [7.3](#73-multi-device-umk-sharing-x25519), [7.5](#75-server-visibility)).

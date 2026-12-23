@@ -3,7 +3,13 @@
 import time
 import uuid
 
+import pytest
 from httpx import AsyncClient
+from sqlalchemy import func, select
+
+from src.auth.models import Device
+from src.sync.models import SyncEntry
+from tests.test_spaces_invites import clean, create_space, join, make_user
 
 
 def _now_ms() -> int:
@@ -532,3 +538,92 @@ async def test_breakdown_counts_live_rows_by_kind(
         "file": 1,
         "html": 1,
     }
+
+
+# ── Pruning tombstones ───────────────────────────────────────────────────
+
+
+async def _left(db, *labels: str) -> list[str]:
+    from src.background import prune_tombstones
+
+    await prune_tombstones(db)
+    kept = set((await db.scalars(select(SyncEntry.client_id))).all())
+    return [x for x in labels if cid(x) in kept]
+
+
+async def _pull_and_report(client: AsyncClient, who: dict) -> None:
+    rows = (await client.get("/api/v1/sync/pull", headers=clean(who))).json()["entries"]
+    r = await client.post("/api/v1/sync/cursor", headers=clean(who), json={"last_server_ts": rows[-1]["server_ts"]})
+    assert r.status_code == 204
+
+
+async def _second_device(client: AsyncClient, who: dict) -> dict:
+    r = await client.post("/api/v1/auth/devices", headers=clean(who), json={"device_name": "2", "platform": "windows"})
+    return {**who, "X-Device-Id": r.json()["device_id"]}
+
+
+async def test_a_tombstone_goes_once_every_device_has_seen_it(client: AsyncClient, db):
+    one = await make_user(client)
+    two = await _second_device(client, one)
+    await client.post("/api/v1/sync/push", headers=clean(one), json={"entries": [
+        _entry("prune-live"), _entry("prune-gone", deleted=True)]})
+    await _pull_and_report(client, one)
+    assert await _left(db, "prune-live", "prune-gone") == ["prune-live", "prune-gone"]
+    await _pull_and_report(client, two)
+    assert await _left(db, "prune-live", "prune-gone") == ["prune-live"]
+
+
+async def test_a_tombstone_in_a_space_waits_for_its_members(client: AsyncClient, db):
+    author, member = await make_user(client), await make_user(client)
+    space = await create_space(client, author)
+    await join(client, member, space, author)
+    shared = {**_entry("prune-shared", deleted=True), "space_ids": [space["space_id"]]}
+    r = await client.post("/api/v1/sync/push", headers=clean(author), json={"entries": [shared]})
+    assert r.json()["accepted"], r.text
+    await _pull_and_report(client, author)
+    assert await _left(db, "prune-shared") == ["prune-shared"]
+    await _pull_and_report(client, member)
+    assert await _left(db, "prune-shared") == []
+
+
+@pytest.mark.parametrize("days,kept", [(170, True), (190, False)])
+async def test_a_device_silent_for_long_is_not_waited_for(client: AsyncClient, db, days: int, kept: bool):
+    one = await make_user(client)
+    two = await _second_device(client, one)
+    await client.post("/api/v1/sync/push", headers=clean(one), json={"entries": [_entry("prune-away", deleted=True)]})
+    await _pull_and_report(client, one)
+    device = await db.get_one(Device, uuid.UUID(two["X-Device-Id"]))
+    device.last_seen_at = _now_ms() - days * 86_400_000
+    await db.commit()
+    assert bool(await _left(db, "prune-away")) is kept
+
+
+async def test_any_request_counts_as_a_sign_of_life(client: AsyncClient, db):
+    who = await make_user(client)
+    device = await db.get_one(Device, uuid.UUID(who["X-Device-Id"]))
+    device.last_seen_at = 1
+    await db.commit()
+    await client.get("/api/v1/sync/pull", headers=clean(who))
+    await db.refresh(device)
+    assert device.last_seen_at > _now_ms() - 60_000
+
+
+async def test_hiding_somebody_elses_item_lasts_as_long_as_the_item(client: AsyncClient, db):
+    author, member = await make_user(client), await make_user(client)
+    space = await create_space(client, author)
+    await join(client, member, space, author)
+    shared = {**_entry("prune-hidden"), "space_ids": [space["space_id"]]}
+    await client.post("/api/v1/sync/push", headers=clean(author), json={"entries": [shared]})
+    r = await client.post("/api/v1/sync/push", headers=clean(member), json={"entries": [_entry("prune-hidden", deleted=True)]})
+    assert r.json()["accepted"], r.text
+    for who in (author, member):
+        await _pull_and_report(client, who)
+    count = select(func.count()).select_from(SyncEntry).where(SyncEntry.client_id == cid("prune-hidden"))
+    await _left(db)
+    assert await db.scalar(count) == 2
+    gone = {**_entry("prune-hidden", deleted=True), "space_ids": [space["space_id"]]}
+    await client.post("/api/v1/sync/push", headers=clean(author), json={"entries": [gone]})
+    for who in (author, member):
+        await _pull_and_report(client, who)
+    await _left(db)
+    assert await db.scalar(count) == 0

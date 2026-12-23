@@ -38,10 +38,12 @@ flowchart LR
 ```
 
 - **Sign-in is Supabase's job.** The app signs in with Supabase directly and sends the resulting token with every request. This server checks it against the project's published keys, or the legacy shared secret on older projects. There is no login, refresh or password route here.
-- **The newest edit wins.** When two devices change the same item, the later edit is kept. Deletes are markers on the item rather than a delete route, and a delete always wins a conflict.
+- **An edit names the version it started from.** If the item has changed since, the server returns its copy and the app merges the two. Deletes are markers on the item rather than a delete route, and the server takes a delete over any stored version.
+- **One database call per push.** A Postgres function checks, saves, numbers and logs the items together, so the log and the data cannot disagree.
+- **Actions can be followed.** Each one carries an id from the device it starts on to every device that receives it. The log holds no content.
 - **Live updates scale out.** Each server copy holds its own WebSocket connections and listens on Redis, and any copy can publish, so every copy delivers. No sticky sessions are needed behind a load balancer.
 - **Files skip the server.** The app uploads and downloads files directly from storage through short-lived links. The server only issues the links, tracks quota, and cleans up uploads that were never confirmed.
-- **Background work runs in-process.** One copy takes a Postgres lock and becomes the leader: it clears stale device presence every minute and orphaned files every hour. There is no separate job queue.
+- **Background work runs in-process.** One copy takes a Postgres lock and becomes the leader: it clears stale device presence every minute, and every hour removes orphaned files, expired sync history and accounts due for deletion. There is no separate job queue.
 
 ## Run it locally
 
@@ -87,10 +89,11 @@ All settings come from environment variables or `.env`. Defaults are in `src/con
 | `SUPABASE_SERVICE_ROLE_KEY` | Server only. Lets admin tools ban or delete accounts. Never give it to an app. |
 | `S3_ENDPOINT_URL`, `S3_BUCKET`, `AWS_*` | File storage. |
 | `APP_CORS_ORIGINS` | Allowed origins, comma separated. |
-| `DEFAULT_BLOB_QUOTA_BYTES` | File storage per user, 50 MB by default, and changeable per user through the admin API. |
 | `EMAIL_PROVIDER`, `BREVO_API_KEY` or `SMTP_*`, `EMAIL_FROM` | Email for space invites only. Supabase sends sign-up and password emails. |
-| `ADMIN_API_KEY` | Unlocks the metrics and admin endpoints. Leave it empty to turn them off. |
+| `ADMIN_API_KEY` | Opens the metrics and admin endpoints to machines. Once a named admin exists, it can only read. |
 | `DOCS_ENABLED` | Serves the interactive API docs. Off by default. |
+
+Limits, rates, retention and feature switches are operating settings: they are in the database, and an admin changes them while the server runs. A setting that is also in the environment is locked to that value. They are declared, with defaults and ranges, in `src/operating_settings.py`.
 
 ## What the API covers
 
@@ -100,9 +103,10 @@ Product routes are versioned and get their prefixes from `src/version.py`; healt
 - **sync:** push, pull and a per-type breakdown.
 - **settings:** one encrypted settings blob per user.
 - **blobs:** file upload and download links, confirmation, and quota.
+- **accounts:** the plan and limits of the signed-in account.
 - **spaces** and **invites:** spaces, membership, join requests, invites, and handing out space keys.
 - **realtime:** the WebSocket that carries live changes and presence.
-- **ops and admin:** health and metrics probes, and a management API behind an admin key.
+- **ops and admin:** health and metrics probes, and a management API for named admins, with roles and an audit log.
 
 Every route, payload and socket event is in [`docs/architecture.md`](docs/architecture.md). This README leaves them out on purpose, so it cannot drift from the contract.
 
@@ -119,6 +123,7 @@ Changing one side means changing the other, and updating `docs/architecture.md` 
 
 ```text
 src/
+|- api/v1.py            the routes in API v1; a breaking v2 gets its own file
 |- main.py              app setup: middleware, routes, startup and shutdown
 |- version.py           API and service versions, and route prefixes
 |- config.py            settings
@@ -127,21 +132,29 @@ src/
 |- database.py          database engine and sessions
 |- redis_client.py      Redis connection pool
 |- limiter.py           rate limiting
-|- background.py        leader-only maintenance: presence and orphaned files
+|- background.py        leader-only maintenance: presence, and files and deleted items nobody needs
+|- operating_settings.py settings an admin can change while the server runs
+|- logs.py              one JSON line per event
+|- metrics.py           counters and timings
 |- realtime.py          WebSocket endpoint, fan-out, presence
 |- email.py             invite email through Brevo or SMTP
+|- signed_objects.py    reads and checks signed items, lists and approvals
 |- supabase_admin.py    Supabase admin calls (ban, delete)
 |- auth/                accounts, setup, devices, public keys; tokens.py checks tokens
-|- sync/                push, pull and conflict handling
-|- settings/            the encrypted settings blob
-|- spaces/              spaces, invites, join requests, key handover
+|- sync/                push and pull; sql.py holds the write rules
+|- tracing/             action log, delivery receipts, the event catalogue
+|- accounts/            plans and account limits
+|- keys/                each account's public identity, pins and sealed settings
+|- user_settings/       the encrypted settings blob
+|- spaces/              spaces, invites, join requests, member lists, key handover
 |- blobs/               file links and quota
 |- announcements/       messages from the server to users
-|- admin/               probes and the management API
+|- admin/               probes, named admins, audit log, user management
 `- web/                 web pages people open in a browser (templates/)
 
 migrations/versions/    Alembic migrations
 tests/                  pytest, one module per area
+changelog/              what changed, one file per server release
 docs/                   architecture.md, DEPLOY.md, ANNOUNCEMENTS.md
 ```
 

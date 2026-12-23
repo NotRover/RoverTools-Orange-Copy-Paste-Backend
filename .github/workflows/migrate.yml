@@ -95,7 +95,7 @@ jobs:
       REVISION: ${{ github.event_name == 'push' && 'head' || inputs.revision }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Check the inputs before touching anything
         run: |
@@ -125,7 +125,7 @@ jobs:
 
       # No floating `v10` tag exists - this project ships immutable releases
       # only (v8.0.0 onward), so the pin is the full version.
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           python-version: "3.14"
           enable-cache: true

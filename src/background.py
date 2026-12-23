@@ -4,7 +4,7 @@ A single asyncio loop, guarded by a Postgres advisory lock so that across N API
 replicas exactly one runs it at a time. If the holding replica dies, the lock is
 released with its connection and another replica takes over on its next attempt.
 
-Four jobs:
+Seven jobs:
   • presence sweep (every 60s) — emit `device:offline` for devices whose presence
     TTL key expired without a clean WebSocket close (backstop to the instant
     on-close signal in realtime.py), and `user:presence` offline when that was
@@ -15,6 +15,11 @@ Four jobs:
     R2 + DB.
   • removal-record pruning (hourly) — drop `space_entry_removals` rows older
     than 90 days.
+  • tombstone pruning (hourly) — drop deleted items once every device that could
+    hold them has seen the deletion.
+  • trace pruning (hourly) — drop action and delivery records past their
+    retention.
+  • account erasure (hourly) — erase accounts whose deletion date has passed.
 """
 
 import asyncio
@@ -25,17 +30,23 @@ from datetime import UTC, datetime, timedelta
 from typing import Awaitable, cast
 
 from redis.asyncio import Redis
-from sqlalchemy import and_, delete, exists, select, text, update
+from sqlalchemy import and_, any_, delete, exists, func, or_, select, text, update
 
 from src import realtime as rt
+from src import operating_settings
+from src.admin import users as admin_users
+from src.auth.models import Device
 from src.blobs import s3
 from src.blobs.models import Blob
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from src.database import AsyncSessionLocal, engine
 from src.spaces.models import SpaceEntryRemoval, SpaceMembership
-from src.sync.models import SyncEntry
+from src.sync.models import SyncCursor, SyncEntry
+from src.sync.service import REMOVAL_RETENTION_MS
 from src.redis_client import get_redis_pool
+from src.tracing import service as tracing
 
 logger = logging.getLogger(__name__)
 
@@ -48,20 +59,9 @@ _ORPHAN_TTL_MS = 3600 * 1000  # unconfirmed blobs older than 1h are orphans
 # push can sit in a client's offline queue for days. Only sweep blobs that have
 # been unreferenced for longer than any plausible queue.
 _UNREFERENCED_GRACE_MS = 7 * 24 * 3600 * 1000
-# How long a space-removal record is kept, and a real cliff rather than a tidy
-# boundary: a device that has been offline longer than this comes back, pulls,
-# finds no record, and keeps its copy of the withdrawn entry. A full resync from
-# a zero cursor does NOT repair it - the client's merge is additive, so an entry
-# that has stopped matching the space arm is simply not mentioned, and nothing
-# deletes it.
-#
-# 90 days is therefore a bet that no device stays away that long while still
-# holding shared content. The rows are ~100 bytes, so the storage argument for
-# pruning at all is weak; the reason to keep a horizon is that unbounded is
-# unbounded. If the bet ever looks wrong, raising this costs almost nothing and
-# lowering it silently restores the bug for exactly the devices that have been
-# gone longest.
-_REMOVAL_RETENTION_MS = 90 * 24 * 3600 * 1000
+# A device silent for this long is not waited for when deleted items are pruned. It must
+# be longer than `REMOVAL_RETENTION_MS`, which is what makes a pull say it was away.
+DEVICE_GONE_MS = 2 * REMOVAL_RETENTION_MS
 
 
 async def run_maintenance(stop: asyncio.Event) -> None:
@@ -110,6 +110,23 @@ async def _leader_loop(stop: asyncio.Event) -> None:
                     await _prune_space_entry_removals(db)
             except Exception:
                 logger.exception("space removal pruning failed")
+            try:
+                async with AsyncSessionLocal() as db:
+                    await prune_tombstones(db)
+            except Exception:
+                logger.exception("tombstone pruning failed")
+            try:
+                async with AsyncSessionLocal() as db:
+                    await tracing.prune(
+                        db, operating_settings.get_int("trace_action_days"), operating_settings.get_int("trace_delivery_days")
+                    )
+            except Exception:
+                logger.exception("trace pruning failed")
+            try:
+                async with AsyncSessionLocal() as db:
+                    await admin_users.erase_due(db, await get_redis_pool())
+            except Exception:
+                logger.exception("account erasure failed")
             elapsed_since_cleanup = 0
 
         await _wait(stop, _PRESENCE_SWEEP_INTERVAL)
@@ -203,7 +220,7 @@ async def _cleanup_orphan_blobs() -> None:
         orphans = await db.scalars(select(Blob).where(Blob.confirmed.is_(False), Blob.created_at < cutoff))
         for blob in orphans.all():
             try:
-                s3.delete_object(blob.key)
+                await asyncio.to_thread(s3.delete_object, blob.key)
             except Exception:
                 logger.exception("failed to delete R2 object %s", blob.key)
                 continue
@@ -218,14 +235,10 @@ async def _prune_space_entry_removals(db: AsyncSession) -> None:
     """Drop removal records old enough that nobody can still need them.
 
     These exist so a device that was offline during a withdrawal learns about it
-    on its next pull. Past the retention window the record is gone and a device
-    that has been away that whole time keeps its copy - see the note on
-    `_REMOVAL_RETENTION_MS` for why that is a cliff and not a clean boundary.
-
-    Deleting sooner is the one dangerous direction: it restores the bug the
-    table was added to fix, for exactly the devices that have been away longest.
+    on its next pull. A device away for longer is told so by the pull
+    (`REMOVAL_RETENTION_MS` in `src/sync/service.py`).
     """
-    cutoff = int((datetime.now(UTC) - timedelta(milliseconds=_REMOVAL_RETENTION_MS)).timestamp() * 1000)
+    cutoff = int((datetime.now(UTC) - timedelta(milliseconds=REMOVAL_RETENTION_MS)).timestamp() * 1000)
     # `RETURNING` rather than reading `rowcount`, which SQLAlchemy's stubs do not
     # expose on the generic `Result`. One statement either way.
     dropped = (
@@ -238,3 +251,51 @@ async def _prune_space_entry_removals(db: AsyncSession) -> None:
     await db.commit()
     if dropped:
         logger.info("space removal pruning: dropped %d record(s)", len(dropped))
+
+
+async def prune_tombstones(db: AsyncSession) -> None:
+    """Drop deleted items that no device has to be told about any more.
+
+    A device has seen a deletion when its cursor is past it. The devices that count
+    are the author's and those of everyone in the item's spaces. One that has shown no
+    sign of life for `DEVICE_GONE_MS` is not waited for. If it does come back, its pull
+    says `removals_incomplete`, and the app compares what it has with the account.
+
+    A tombstone over somebody else's item says "not on my devices", and stays for as
+    long as that item does: without it the item would come back.
+    """
+    cutoff = int((datetime.now(UTC) - timedelta(milliseconds=DEVICE_GONE_MS)).timestamp() * 1000)
+    theirs = aliased(SyncEntry)
+    hidden = exists().where(
+        theirs.client_id == SyncEntry.client_id,
+        theirs.entry_type == SyncEntry.entry_type,
+        theirs.user_id != SyncEntry.user_id,
+        theirs.deleted_at.is_(None),
+    )
+    seen = func.coalesce(SyncCursor.last_server_ts, 0)
+    in_its_spaces = exists().where(
+        SpaceMembership.user_id == Device.user_id,
+        SpaceMembership.space_id == any_(SyncEntry.space_ids),
+    )
+    unaware = (
+        select(Device.id)
+        .outerjoin(SyncCursor, SyncCursor.device_id == Device.id)
+        .where(
+            or_(Device.user_id == SyncEntry.user_id, in_its_spaces),
+            func.greatest(Device.last_seen_at, seen) >= cutoff,
+            seen < SyncEntry.server_ts,
+        )
+        .correlate(SyncEntry)
+        .exists()
+    )
+    dropped = (
+        await db.scalars(
+            delete(SyncEntry)
+            .where(SyncEntry.deleted_at.is_not(None), ~hidden, ~unaware)
+            .returning(SyncEntry.id)
+            .execution_options(synchronize_session=False)
+        )
+    ).all()
+    await db.commit()
+    if dropped:
+        logger.info("tombstone pruning: dropped %d row(s)", len(dropped))

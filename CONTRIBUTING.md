@@ -19,13 +19,15 @@ approach.
 | Path | What it is |
 |------|------------|
 | `src/main.py` | App composition and router mounting |
-| `src/auth/`, `src/sync/`, `src/spaces/`, `src/blobs/`, `src/settings/` | Domain modules |
+| `src/auth/`, `src/sync/`, `src/spaces/`, `src/blobs/`, `src/keys/`, `src/user_settings/` | Domain modules |
 | `src/realtime.py` | WebSocket endpoint, in-process hub, Redis pub/sub fan-out |
 | `src/version.py` | Single source for API and service versions and route prefixes |
 | `migrations/` | Alembic migrations |
 | `docs/architecture.md` | The wire contract: routes, payloads, DDL, socket events, crypto envelope |
 | `tests/` | pytest suite, one module per domain |
 
+Files that define the API carry its version: `router_v1.py` and `schemas_v1.py`. A change
+that would break an existing app goes in a `_v2` file beside them.
 Routers stay thin: HTTP concerns in the route, logic in the domain service.
 Never hardcode route prefixes; they come from `src/version.py`.
 

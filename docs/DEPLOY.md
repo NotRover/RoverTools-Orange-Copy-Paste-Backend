@@ -719,6 +719,21 @@ To see which revision the database is on, run the workflow with `action=current`
 changes nothing. The last recorded upgrade was to `0020`, on 2026-09-26. A revision added after
 that has not reached the database until someone applies it.
 
+### Migrations 0022 to 0025: apply before you deploy
+
+The deploy timer picks up `main` by itself, so the order matters. The new code reads
+columns that `0024` adds at sign-in and on every sync. Without them every request fails.
+
+1. Push the migration files on their own first, or stop the timer on the box:
+   `sudo systemctl stop rovertools-deploy.timer`.
+2. Run the workflow with `action=preview-sql` and read it.
+3. Run it with `action=upgrade`, `revision=head` and `confirm=migrate`.
+4. Check that `action=current` reports `0025`.
+5. Deploy the code, or start the timer again.
+
+The code that is live now keeps working on the migrated database. To go back afterwards,
+roll back the code and leave the database as it is.
+
 ### By hand
 
 This is equivalent, for a database the workflow holds no credentials for. **Warning:**
@@ -907,7 +922,7 @@ All under `orange-copy-paste-clipboard-backend/`. Read them for detail; the non-
 - **`Dockerfile`** - builds from `uv.lock` with `uv sync --frozen`, so a build ships the
   exact locked versions. It runs as a non-root user, with a `HEALTHCHECK` on
   `/internal/healthz`. That endpoint returns 200 whenever the process can serve. A degraded
-  Postgres or Redis shows in the body, not the status code (`src/admin/router.py:137`).
+  Postgres or Redis shows in the body, not the status code (`healthz` in `src/admin/router.py`).
   That makes it the right liveness signal for a swap. `.dockerignore` keeps
   `.git`/`.venv`/tests/docs out of the build context.
 - **`docker-compose.prod.yml`** - `caddy` (published 80/443), `api` (`build: .`, tagged
@@ -1122,6 +1137,22 @@ To check what the narrowing cost:
    `- /:/host/root:ro,rslave` to the `netdata` volumes in `docker-compose.prod.yml`.
    **Warning:** that mount gives the agent read access to every file on the box, `.env`
    included.
+
+**Make yourself an admin.** The admin API answers named admins who signed in with two
+factors. Turn on two-factor for your account in Supabase first. Then, on the box, with your
+Supabase user id:
+
+```bash
+cd ~/app
+docker compose -f docker-compose.prod.yml exec api python -m src.admin.grant <user-id> operate "Your Name"
+```
+
+From then on `X-Admin-Key` can only read. Later admins are added through the API. Roles and
+routes: [`architecture.md` section 5.7](architecture.md#57-internal-routes).
+
+**Change a setting without a deploy.** Limits, rates and switches are operating settings.
+List them with `GET /internal/v1/admin/settings` and change one with `PUT`. A setting that
+is also in `.env` is locked to that value; remove the line and redeploy to unlock it.
 
 **Restrict who can reach it.** `METRICS_ALLOW_CIDR` in `.env` is a space-separated list of
 source ranges that Caddy lets through to the status site. Everyone else gets 403 before
@@ -1449,7 +1480,8 @@ The remaining routine operations:
 | R2 | 10 GB storage with **zero egress**. Binary blobs are the real storage cost; at the 50 MB default quota the free 10 GB covers ~200 users | ~$0.015/GB-mo |
 | Redis | In-container and free | - |
 
-`DEFAULT_BLOB_QUOTA_BYTES` in `.env` sets the default per-user blob quota. The quota and
+The `default_blob_quota_bytes` setting is the default per-user blob quota. If `.env` has
+`DEFAULT_BLOB_QUOTA_BYTES`, that value wins and the setting is locked. The quota and
 per-entry limits themselves are in [architecture.md](architecture.md).
 
 ---

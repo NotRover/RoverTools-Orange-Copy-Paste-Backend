@@ -32,8 +32,12 @@ local, and `DELETE` on the server does not take it back.
 surface answers `503`, which is the intended posture for an environment that
 should not be posting announcements.
 
-Every call below wants that key in `X-Admin-Key`. It opens every admin route,
-so keep it out of shell history that other people can read.
+Every call below sends that key in `X-Admin-Key`. Keep it out of shell history that other
+people can read.
+
+Once the service has a named admin, the key can only read. Posting then needs an access
+token from an admin with the `operate` role: replace the header in each command with
+`-H "Authorization: Bearer $ADMIN_TOKEN"`.
 
 ```bash
 export ADMIN_KEY='<the value from the service environment>'

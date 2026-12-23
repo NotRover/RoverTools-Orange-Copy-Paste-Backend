@@ -4,6 +4,7 @@ import uuid
 
 from httpx import AsyncClient
 
+from src import operating_settings
 from src.config import settings
 from src.version import API_VERSION, SERVICE_VERSION
 from tests.conftest import make_token
@@ -204,7 +205,9 @@ async def test_discovery_returns_public_settings(client: AsyncClient, monkeypatc
     assert resp.status_code == 200
     assert resp.headers["X-API-Version"] == API_VERSION
     assert resp.headers["Cache-Control"] == "no-store"
-    assert resp.json() == {
+    body = resp.json()
+    assert set(body.pop("settings")) == set(operating_settings.public_values())
+    assert body == {
         "api_version": API_VERSION,
         "service_version": SERVICE_VERSION,
         "supabase_url": "https://example-ref.supabase.co",

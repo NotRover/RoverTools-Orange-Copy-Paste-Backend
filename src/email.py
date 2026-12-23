@@ -107,9 +107,11 @@ def _send_brevo(to_address: str, subject: str, html_body: str, text_body: str) -
     if resp is None:  # unreachable: the loop either sets it or raises
         raise RuntimeError("Brevo send made no attempt")
     if resp.status_code not in (200, 201):
-        logger.error("Brevo send failed: status=%s body=%s", resp.status_code, resp.text[:400])
+        # The body can quote the recipient, so it stays out of the log. Brevo's own
+        # dashboard has it.
+        logger.error("Brevo send failed: status=%s", resp.status_code)
         resp.raise_for_status()
-    logger.info("Brevo: delivered to %s (subject=%r)", to_address, subject)
+    logger.info("mail delivered", extra={"fields": {"provider": "brevo"}})
 
 
 def _send_smtp(to_address: str, subject: str, html_body: str, text_body: str) -> None:
@@ -143,7 +145,7 @@ def _send_smtp(to_address: str, subject: str, html_body: str, text_body: str) ->
             f"(OVH filters 25 and the submission ports), set EMAIL_PROVIDER=brevo "
             f"and send over HTTPS instead."
         ) from exc
-    logger.info("SMTP: delivered to %s (subject=%r)", to_address, subject)
+    logger.info("mail delivered", extra={"fields": {"provider": "smtp"}})
 
 
 def _send(to_address: str, subject: str, html_body: str, text_body: str = "") -> None:
@@ -222,4 +224,4 @@ def send_sharing_invite(
     try:
         _send(invitee_email, subject, html, text)
     except Exception:
-        logger.exception("Failed to send sharing invite email to %s", invitee_email)
+        logger.exception("failed to send a space invite email")

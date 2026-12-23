@@ -8,22 +8,37 @@ secret the app verifies against. Redis is replaced by fakeredis.
 """
 
 import os
+import subprocess
+import sys
 import time
 import uuid
 from collections.abc import AsyncGenerator
+from pathlib import Path
 
 # src/config.py has no defaults for these; a checkout without a .env still has to
 # import the app. Placeholders only: tests override the database and Redis.
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://postgres:postgres@localhost:5432/clipboard_test")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
-os.environ.setdefault("AWS_ACCESS_KEY_ID", "test")
-os.environ.setdefault("AWS_SECRET_ACCESS_KEY", "test")
+# Set, not defaulted: a developer's .env holds working credentials, and a test must
+# never reach the live Supabase project, mail provider or file bucket. The environment
+# beats .env.
+os.environ.update(
+    AWS_ACCESS_KEY_ID="test",
+    AWS_SECRET_ACCESS_KEY="test",
+    S3_ENDPOINT_URL="http://127.0.0.1:9",
+    SUPABASE_URL="",
+    SUPABASE_SERVICE_ROLE_KEY="",
+    BREVO_API_KEY="",
+    SMTP_HOST="127.0.0.1",
+    SMTP_PORT="9",
+)
 
 import jwt
 import pytest
 import pytest_asyncio
 from fakeredis.aioredis import FakeRedis
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import make_url, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from src.config import settings
@@ -85,6 +100,34 @@ async def test_engine():
     yield engine
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
+    await engine.dispose()
+
+
+@pytest_asyncio.fixture(scope="session")
+async def migrated_engine():
+    """A second database built by Alembic instead of `create_all`.
+
+    The models leave out constraints that exist only in the migrations (foreign keys
+    to `profiles` and `devices`), so a test on `create_all` tables passes over
+    deletes the real database refuses.
+    """
+    url = make_url(TEST_DB_URL)
+    name = f"{url.database}_migrated"
+    admin = create_async_engine(url, isolation_level="AUTOCOMMIT")
+    async with admin.connect() as conn:
+        await conn.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        await conn.execute(text(f'CREATE DATABASE "{name}"'))
+    await admin.dispose()
+    migrated = url.set(database=name).render_as_string(hide_password=False)
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=Path(__file__).parent.parent,
+        env={**os.environ, "DATABASE_URL": migrated},
+        check=True,
+        capture_output=True,
+    )
+    engine = create_async_engine(migrated)
+    yield engine
     await engine.dispose()
 
 

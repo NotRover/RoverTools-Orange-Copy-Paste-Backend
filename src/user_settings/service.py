@@ -4,8 +4,8 @@ from sqlalchemy import ColumnElement, and_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.settings.models import UserSettings
-from src.settings.schemas import SettingsPutRequest, SettingsPutResponse
+from src.user_settings.models import UserSettings
+from src.user_settings.schemas_v1 import SettingsPutRequest, SettingsPutResponse
 
 
 async def get_settings(db: AsyncSession, user_id: str) -> UserSettings | None:

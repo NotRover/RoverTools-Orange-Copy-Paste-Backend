@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     # "production" unless told otherwise, so an unset variable never turns on
     # development behaviour on a real host.
     app_env: str = "production"
+    # Least severe level written to the log: debug, info, warning or error.
+    log_level: str = "info"
     # Log every SQL statement. Needs APP_ENV=development as well: statement logs
     # carry ciphertext and ids, and must not reach a production journal.
     sql_echo: bool = False
@@ -100,6 +102,12 @@ class Settings(BaseSettings):
     # max-size rows in one batch while no legitimate request comes near it;
     # the largest the client ever sends is a single row plus its envelope.
     max_request_bytes: int = 8_388_608
+
+    # ── Tracing ───────────────────────────────────────────────────────────────────
+    # Days the action log and the per-device delivery records are kept. The website's
+    # security page states these, so change both together.
+    trace_action_days: int = 14
+    trace_delivery_days: int = 3
 
     # ── Admin ─────────────────────────────────────────────────────────────────────
     admin_api_key: str = ""  # Required for /internal/* admin endpoints; empty disables them (503)

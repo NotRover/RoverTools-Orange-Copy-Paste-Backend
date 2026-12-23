@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import uuid
 from datetime import UTC, datetime
@@ -6,13 +7,13 @@ from fastapi import HTTPException, status
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.auth.models import Profile
-from src.config import settings
+from src import operating_settings
+from src.accounts import service as accounts
 from src.blobs import s3
 from src.blobs.models import Blob
 from src.spaces.models import SpaceMembership
 from src.sync.models import SyncEntry
-from src.blobs.schemas import (
+from src.blobs.schemas_v1 import (
     ConfirmUploadBody,
     DownloadUrlResponse,
     QuotaResponse,
@@ -62,14 +63,13 @@ async def _used_bytes(db: AsyncSession, uid: uuid.UUID, *, with_reservations: bo
 
 
 async def _quota_bytes(db: AsyncSession, uid: uuid.UUID) -> int:
-    profile = await db.scalar(select(Profile).where(Profile.id == uid))
-    if not profile:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
-    return profile.blob_bytes_quota
+    return await accounts.limit(db, str(uid), "default_blob_quota_bytes")
 
 
 async def request_upload(db: AsyncSession, user_id: str, body: RequestUploadBody) -> RequestUploadResponse:
-    # Size (1 byte to 5 MB) and type are enforced on the body schema.
+    # The schema holds the type list and the fixed 5 MB ceiling; this one can be lower.
+    if body.size_bytes > operating_settings.get_int("max_blob_bytes"):
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="file_too_large")
     uid = uuid.UUID(user_id)
     await _lock_quota(db, uid)
     if await _used_bytes(db, uid, with_reservations=True) + body.size_bytes > await _quota_bytes(db, uid):
@@ -113,13 +113,14 @@ async def confirm_upload(db: AsyncSession, user_id: str, body: ConfirmUploadBody
     if blob.confirmed:
         return  # idempotent
 
-    head = s3.head_object(blob.key)
+    # In a thread: boto3 blocks, and this process has other people's sockets to serve.
+    head = await asyncio.to_thread(s3.head_object, blob.key)
     if head is None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Upload not found in storage")
     if head.size_bytes != blob.size_bytes or (
         head.checksum_sha256 is not None and head.checksum_sha256 != _hex_to_b64(blob.checksum)
     ):
-        s3.delete_object(blob.key)
+        await asyncio.to_thread(s3.delete_object, blob.key)
         await db.delete(blob)
         await db.commit()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Upload does not match what was declared")
@@ -250,10 +251,11 @@ async def _entry_count(db: AsyncSession, uid: uuid.UUID) -> int:
 
 async def get_quota(db: AsyncSession, user_id: str) -> QuotaResponse:
     uid = uuid.UUID(user_id)
+    limits = (await accounts.standing(db, user_id)).limits
     return QuotaResponse(
         used_bytes=await _used_bytes(db, uid),
-        quota_bytes=await _quota_bytes(db, uid),
+        quota_bytes=limits["default_blob_quota_bytes"],
         entry_count=await _entry_count(db, uid),
-        entry_limit=settings.max_entries_per_user,
-        max_entry_bytes=settings.max_entry_bytes,
+        entry_limit=limits["max_entries_per_user"],
+        max_entry_bytes=operating_settings.get_int("max_entry_bytes"),
     )

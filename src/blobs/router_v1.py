@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.blobs import service
-from src.blobs.schemas import (
+from src.blobs.schemas_v1 import (
     ConfirmUploadBody,
     DownloadUrlResponse,
     QuotaResponse,
@@ -13,12 +13,13 @@ from src.blobs.schemas import (
 from src.database import get_db
 from src.dependencies import get_current_user_id
 from src.limiter import limiter
+from src.operating_settings import rate
 
 router = APIRouter(prefix="/blobs", tags=["blobs"])
 
 
 @router.post("/request-upload", response_model=RequestUploadResponse)
-@limiter.limit("120/minute")
+@limiter.limit(rate("rate_blob_upload"))
 async def request_upload(
     request: Request,
     body: RequestUploadBody,
@@ -34,7 +35,7 @@ async def request_upload(
 
 
 @router.post("/confirm-upload", status_code=204)
-@limiter.limit("120/minute")
+@limiter.limit(rate("rate_blob_upload"))
 async def confirm_upload(
     request: Request,
     body: ConfirmUploadBody,
@@ -70,7 +71,7 @@ async def release_upload(
 
 
 @router.get("/{blob_key:path}/download-url", response_model=DownloadUrlResponse)
-@limiter.limit("300/minute")
+@limiter.limit(rate("rate_blob_download"))
 async def download_url(
     request: Request,
     blob_key: str,

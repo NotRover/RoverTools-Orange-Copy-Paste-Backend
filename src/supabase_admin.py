@@ -15,7 +15,11 @@ from src.config import settings
 _BAN_FOREVER = "876000h"
 
 
-def _require_config() -> tuple[str, dict[str, str]]:
+def configured() -> bool:
+    return bool(settings.supabase_url and settings.supabase_service_role_key)
+
+
+def require_config() -> tuple[str, dict[str, str]]:
     if not settings.supabase_url or not settings.supabase_service_role_key:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -31,7 +35,7 @@ def _require_config() -> tuple[str, dict[str, str]]:
 
 
 async def get_user(user_id: str) -> dict | None:
-    base, headers = _require_config()
+    base, headers = require_config()
     async with httpx.AsyncClient(timeout=15) as client:
         resp = await client.get(f"{base}/auth/v1/admin/users/{user_id}", headers=headers)
     if resp.status_code == 404:
@@ -41,7 +45,7 @@ async def get_user(user_id: str) -> dict | None:
 
 
 async def set_banned(user_id: str, banned: bool) -> None:
-    base, headers = _require_config()
+    base, headers = require_config()
     body = {"ban_duration": _BAN_FOREVER if banned else "none"}
     async with httpx.AsyncClient(timeout=15) as client:
         resp = await client.put(f"{base}/auth/v1/admin/users/{user_id}", headers=headers, json=body)
@@ -49,8 +53,17 @@ async def set_banned(user_id: str, banned: bool) -> None:
 
 
 async def delete_user(user_id: str) -> None:
-    base, headers = _require_config()
+    base, headers = require_config()
     async with httpx.AsyncClient(timeout=15) as client:
         resp = await client.delete(f"{base}/auth/v1/admin/users/{user_id}", headers=headers)
     if resp.status_code not in (200, 204, 404):
         resp.raise_for_status()
+
+
+async def resend_confirmation(email: str) -> None:
+    base, headers = require_config()
+    async with httpx.AsyncClient(timeout=15) as client:
+        resp = await client.post(
+            f"{base}/auth/v1/resend", headers=headers, json={"type": "signup", "email": email}
+        )
+    resp.raise_for_status()

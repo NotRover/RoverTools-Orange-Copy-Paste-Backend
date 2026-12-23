@@ -1,12 +1,19 @@
 """Application-level middleware."""
 
+import logging
+import time
+
 from starlette import status
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from src import metrics
+from src.logs import new_request_id, request_id
 from src.version import API_VERSION
+
+logger = logging.getLogger(__name__)
 
 
 def _content_length(scope: Scope) -> int | None:
@@ -98,6 +105,57 @@ class BodySizeLimitMiddleware:
 
 async def _no_receive() -> Message:  # pragma: no cover - defensive
     return {"type": "http.disconnect"}
+
+
+class RequestLogMiddleware:
+    """One log line and one timing per request, under an id the reply also carries.
+
+    Logs the route template (`/spaces/{space_id}`), never the path or the query: a
+    path can hold an invite code. The id is always ours, so a client cannot write
+    its own text into the log. Outermost, so a refusal by any other middleware is
+    counted too.
+    """
+
+    # Polled every few seconds by the container health check and the metrics reader.
+    _QUIET = frozenset({"/internal/healthz", "/internal/metrics"})
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        rid = new_request_id()
+        token = request_id.set(rid)
+        started = time.perf_counter()
+        code = 500
+
+        async def send_with_id(message: Message) -> None:
+            nonlocal code
+            if message["type"] == "http.response.start":
+                code = message["status"]
+                message.setdefault("headers", []).append((b"x-request-id", rid.encode()))
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_id)
+        finally:
+            ms = (time.perf_counter() - started) * 1000
+            route = getattr(scope.get("route"), "path", None) or "unmatched"
+            method = scope["method"]
+            metrics.http_ms.observe(ms, route=route, method=method, status=f"{code // 100}xx")
+            level = logging.DEBUG if route in self._QUIET and code < 500 else logging.INFO
+            state = scope.get("state") or {}
+            logger.log(
+                level,
+                "request",
+                extra={"fields": {
+                    "method": method, "route": route, "status": code, "ms": round(ms, 1),
+                    "user_id": state.get("user_id"),
+                }},
+            )
+            request_id.reset(token)
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):

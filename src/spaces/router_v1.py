@@ -9,24 +9,34 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src import realtime as rt
 from src.database import get_db
 from src.dependencies import get_current_user_id, get_redis
+from src.keys import service as keys
 from src.limiter import limiter
 from src.spaces import invites as invites_module
 from src.spaces import join_requests as join_requests_module
-from src.spaces import service
+from src.spaces import member_lists, service
 from src.spaces.models import Space
-from src.spaces.schemas import (
+from src.spaces.schemas_v1 import (
+    ApproveJoinRequest,
+    ChainIn,
+    ChainOut,
     CommentCountOut,
     CommentOut,
     CreateCommentRequest,
+    CreateInviteRequest,
     CreateSpaceRequest,
     CreateSpaceResponse,
     DistributeKeysRequest,
+    InviteOut,
     JoinRequest,
+    JoinRequestOut,
     JoinResponse,
+    MyJoinRequestOut,
+    RemovalIn,
     SpaceOut,
     UpdateSpaceRequest,
+    WrapsIn,
 )
-from src.sync.schemas import CLIENT_ID_PATTERN
+from src.sync.schemas_v1 import CLIENT_ID_PATTERN
 
 EntryType = Literal["clipboard", "note"]
 
@@ -76,7 +86,7 @@ async def list_spaces(
 
 
 @router.get(
-    "/my-join-requests", response_model=list[join_requests_module.MyJoinRequestOut]
+    "/my-join-requests", response_model=list[MyJoinRequestOut]
 )
 async def list_my_join_requests(
     db: AsyncSession = Depends(get_db),
@@ -190,7 +200,7 @@ async def join_space(
     return JoinResponse(status="pending", space_name=space.name)
 
 
-@router.get("/{space_id}/join-requests", response_model=list[join_requests_module.JoinRequestOut])
+@router.get("/{space_id}/join-requests", response_model=list[JoinRequestOut])
 async def list_join_requests(
     space_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -212,7 +222,7 @@ async def list_join_requests(
 async def approve_join_request(
     space_id: uuid.UUID,
     request_id: uuid.UUID,
-    body: join_requests_module.ApproveJoinRequest,
+    body: ApproveJoinRequest,
     db: AsyncSession = Depends(get_db),
     redis: Redis = Depends(get_redis),
     current: tuple[str, str] = Depends(get_current_user_id),
@@ -229,7 +239,7 @@ async def approve_join_request(
     """
     user_id, _ = current
     _, row = await join_requests_module.approve(
-        db, space_id, request_id, user_id, body.wrapped_space_keys
+        db, space_id, request_id, user_id, body.wrapped_space_keys, body.admission
     )
     joiner = str(row.user_id)
     await rt.publish_space_membership_changed(redis, str(space_id), "joined", joiner)
@@ -307,7 +317,9 @@ async def remove_space_entry(
     Emits `space:entry_removed` to the space channel.
     """
     user_id, device_id = current
-    author_id = await service.remove_entry_from_space(db, space_id, client_id, entry_type, user_id)
+    author_id, trace_id = await service.remove_entry_from_space(
+        db, space_id, client_id, entry_type, user_id, device_id
+    )
     # This device already dropped its copy when it issued the call.
     await rt.publish_space_entry_removed(
         redis,
@@ -317,6 +329,35 @@ async def remove_space_entry(
         author_id,
         removed_by=user_id,
         origin_device=device_id,
+        trace_id=str(trace_id),
+    )
+
+
+@router.post(
+    "/{space_id}/entries/{client_id}/remove", status_code=204, dependencies=[Depends(keys.require_enabled)]
+)
+async def remove_signed_entry(
+    space_id: uuid.UUID,
+    client_id: Annotated[str, Path(pattern=CLIENT_ID_PATTERN)],
+    body: RemovalIn,
+    entry_type: EntryType = "clipboard",
+    db: AsyncSession = Depends(get_db),
+    redis: Redis = Depends(get_redis),
+    current: tuple[str, str] = Depends(get_current_user_id),
+):
+    """The v3 form of the route above, carrying the removal the remover signed.
+
+    Requires: Bearer token + X-Device-Id header.
+    Emits `space:entry_removed` to the space channel, with the signed removal.
+    """
+    user_id, device_id = current
+    await service.check_signed_removal(db, space_id, client_id, entry_type, user_id, body.removal)
+    author_id, trace_id = await service.remove_entry_from_space(
+        db, space_id, client_id, entry_type, user_id, device_id, signed=body.removal
+    )
+    await rt.publish_space_entry_removed(
+        redis, str(space_id), client_id, entry_type, author_id, removed_by=user_id,
+        origin_device=device_id, trace_id=str(trace_id), removal=body.removal,
     )
 
 
@@ -341,12 +382,12 @@ async def delete_space(
     await service.delete_space(db, space_id, user_id)
 
 
-@router.post("/{space_id}/invites", response_model=invites_module.InviteOut, status_code=201)
+@router.post("/{space_id}/invites", response_model=InviteOut, status_code=201)
 @limiter.limit("30/hour")
 async def send_space_invite(
     request: Request,
     space_id: uuid.UUID,
-    body: invites_module.CreateInviteRequest,
+    body: CreateInviteRequest,
     background: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     redis: Redis = Depends(get_redis),
@@ -490,3 +531,49 @@ async def delete_space_comment(
         },
         device_id,
     )
+
+
+@router.get("/{space_id}/chain", response_model=ChainOut, dependencies=[Depends(keys.require_enabled)])
+async def read_chain(
+    space_id: uuid.UUID,
+    after_revision: Annotated[int, Query(ge=0)] = 0,
+    db: AsyncSession = Depends(get_db),
+    current: tuple[str, str] = Depends(get_current_user_id),
+):
+    """The space's signed member lists after a revision, and the caller's key wrap."""
+    return await member_lists.read_chain(db, space_id, current[0], after_revision)
+
+
+@router.post("/{space_id}/chain", status_code=204, dependencies=[Depends(keys.require_enabled)])
+@limiter.limit("60/minute")
+async def publish_list(
+    request: Request,
+    space_id: uuid.UUID,
+    body: ChainIn,
+    db: AsyncSession = Depends(get_db),
+    redis: Redis = Depends(get_redis),
+    current: tuple[str, str] = Depends(get_current_user_id),
+):
+    """Owner only. The next member list, and wraps of its key, saved together.
+
+    409 `list_changed` when another device published first, `members_changed` when the
+    membership moved. Either way: read the chain again and start over.
+    """
+    revision = await member_lists.publish_list(db, space_id, current[0], body)
+    await rt.publish(redis, f"space:{space_id}", "space:chain_changed",
+                     {"space_id": str(space_id), "revision": revision}, origin_device=current[1])
+
+
+@router.post("/{space_id}/wraps", status_code=204, dependencies=[Depends(keys.require_enabled)])
+@limiter.limit("60/minute")
+async def send_wraps(
+    request: Request,
+    space_id: uuid.UUID,
+    body: WrapsIn,
+    db: AsyncSession = Depends(get_db),
+    redis: Redis = Depends(get_redis),
+    current: tuple[str, str] = Depends(get_current_user_id),
+):
+    """Give the current key to members who are waiting for it."""
+    for user_id in await member_lists.send_wraps(db, space_id, current[0], body.wraps):
+        await rt.publish(redis, f"user:{user_id}", "space:chain_changed", {"space_id": str(space_id), "revision": None})

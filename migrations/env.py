@@ -8,12 +8,17 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 # Import all models so Alembic can detect them
+from src.accounts.models import AccountOverride, Plan  # noqa: F401
+from src.admin.models import AdminAudit, AdminUser  # noqa: F401
 from src.announcements.models import Announcement  # noqa: F401
 from src.auth.models import Device, Profile  # noqa: F401
 from src.blobs.models import Blob  # noqa: F401
-from src.spaces.models import Space, SpaceInvite, SpaceMembership  # noqa: F401
-from src.settings.models import UserSettings  # noqa: F401
-from src.sync.models import SyncCursor, SyncEntry  # noqa: F401
+from src.spaces.models import Space, SpaceInvite, SpaceMemberList, SpaceMembership  # noqa: F401
+from src.user_settings.models import UserSettings  # noqa: F401
+from src.sync.models import SyncClock, SyncCursor, SyncEntry  # noqa: F401
+from src.tracing.models import SyncAction, SyncDelivery  # noqa: F401
+from src.operating_settings import OperatingSetting  # noqa: F401
+from src.keys.models import AccountKeys  # noqa: F401
 from src.database import Base
 
 config = context.config

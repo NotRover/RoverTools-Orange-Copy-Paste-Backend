@@ -89,7 +89,11 @@ async def test_unconfirmed_uploads_count_against_the_quota_while_they_can_land(
 
     headers = {k: v for k, v in auth_headers.items() if not k.startswith("_")}
     await db.execute(
-        text("UPDATE profiles SET blob_bytes_quota = 3000 WHERE id = :u"), {"u": auth_headers["_user_id"]}
+        text(
+            "INSERT INTO account_overrides (user_id, key, value, reason, created_at) "
+            "VALUES (:u, 'default_blob_quota_bytes', 3000, 'test', 0)"
+        ),
+        {"u": auth_headers["_user_id"]},
     )
     await db.commit()
     with patch("src.blobs.s3.generate_presigned_put", return_value="https://r2.example.com/put"):

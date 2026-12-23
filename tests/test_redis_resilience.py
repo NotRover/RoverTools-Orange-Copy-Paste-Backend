@@ -253,6 +253,8 @@ def test_one_stalled_socket_does_not_hold_up_the_others():
             original, rt.SEND_TIMEOUT = rt.SEND_TIMEOUT, 0.05
             try:
                 await rt._broadcast_local("space:s", "payload")
+                assert not stalled.closed, "queueing must not wait for the stalled socket"
+                await asyncio.sleep(0.15)
             finally:
                 rt.SEND_TIMEOUT = original
             return healthy.received, stalled.received, stalled.closed
@@ -277,6 +279,7 @@ def test_the_origin_device_is_still_skipped():
         rt._channels["user:u"] = {(author, "d-author"), (other, "d-other")}  # type: ignore[arg-type]
         try:
             await rt._broadcast_local("user:u", "payload", exclude_device="d-author")
+            await asyncio.sleep(0.01)
             return author.received, other.received
         finally:
             rt._channels.pop("user:u", None)
@@ -303,7 +306,7 @@ def test_a_socket_moves_between_channels_in_one_step():
         ws = _Socket()
         try:
             await rt._register(ws, "d1", ["user:u", "space:old"])  # type: ignore[arg-type]
-            await rt._rebind(ws, ["user:u", "space:new"])  # type: ignore[arg-type]
+            await rt._rebind(ws, ["user:u", "space:new"], next(rt._readings))  # type: ignore[arg-type]
             return (
                 set(rt._ws_channels.get(ws, set())),  # type: ignore[arg-type]
                 {ch for ch, members in rt._channels.items() if (ws, "d1") in members},
@@ -325,7 +328,7 @@ def test_a_socket_that_left_is_not_resurrected_by_a_rebind():
         ws = _Socket()
         await rt._register(ws, "d1", ["user:u"])  # type: ignore[arg-type]
         await rt._unregister(ws)  # type: ignore[arg-type]
-        await rt._rebind(ws, ["user:u", "space:new"])  # type: ignore[arg-type]
+        await rt._rebind(ws, ["user:u", "space:new"], next(rt._readings))  # type: ignore[arg-type]
         return ws in rt._ws_channels, "space:new" in rt._channels  # type: ignore[operator]
 
     still_bound, channel_recreated = asyncio.run(scenario())
@@ -371,6 +374,32 @@ def test_membership_re_resolves_every_local_socket_of_that_user():
     assert stranger_on == {"user:other", rt.BROADCAST_CHANNEL}, "somebody else must not move"
 
 
+def test_an_older_reading_of_the_spaces_does_not_undo_a_newer_one():
+    """Joining two spaces at once reads the user's spaces twice. When the first reading
+    finishes last, it must not take the second space's live updates away again."""
+
+    async def scenario() -> set[str]:
+        ws = _Socket()
+        resolved = rt._resolve_channels
+        answers = [(0.05, ["user:u", "space:one"]), (0.0, ["user:u", "space:one", "space:two"])]
+
+        async def fake_resolve(user_id: str) -> list[str]:
+            wait, channels = answers.pop(0)
+            await asyncio.sleep(wait)
+            return channels
+
+        rt._resolve_channels = fake_resolve  # type: ignore[assignment]
+        try:
+            await rt._register(ws, "d1", ["user:u"])  # type: ignore[arg-type]
+            await asyncio.gather(rt._resync_user_channels("u"), rt._resync_user_channels("u"))
+            return set(rt._ws_channels[ws])  # type: ignore[index]
+        finally:
+            rt._resolve_channels = resolved  # type: ignore[assignment]
+            await rt._unregister(ws)  # type: ignore[arg-type]
+
+    assert "space:two" in asyncio.run(scenario())
+
+
 def test_a_replica_holding_no_socket_for_that_user_does_no_work():
     """Every replica sees every membership event, and only one of them holds
     the socket. The others must not each spend a query finding that out."""
@@ -403,7 +432,7 @@ def test_a_departing_socket_reports_the_channels_it_ended_up_on():
     async def scenario() -> list[str]:
         ws = _Socket()
         await rt._register(ws, "d1", ["user:u", "space:old"])  # type: ignore[arg-type]
-        await rt._rebind(ws, ["user:u", "space:old", "space:joined-since"])  # type: ignore[arg-type]
+        await rt._rebind(ws, ["user:u", "space:old", "space:joined-since"], next(rt._readings))  # type: ignore[arg-type]
         return await rt._unregister(ws)  # type: ignore[arg-type]
 
     left = asyncio.run(scenario())

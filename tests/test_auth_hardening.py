@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from src import realtime
+from src import realtime, operating_settings
 from src.auth import service
 from src.auth.models import Profile
 from src.config import settings
@@ -463,7 +463,7 @@ def test_ws_closes_when_the_token_expires(ws_app):
 
 
 async def test_socket_slots_are_capped_per_user(monkeypatch):
-    monkeypatch.setattr(realtime, "MAX_SOCKETS_PER_USER", 2)
+    monkeypatch.setitem(operating_settings._stored, "max_sockets_per_user", 2)
     user_id = str(uuid.uuid4())
     sockets = [object(), object(), object()]
     assert await realtime._reserve_slot(user_id, sockets[0])  # type: ignore[arg-type]

@@ -9,10 +9,14 @@ from redis.asyncio import Redis
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import realtime as rt
+from src import signed_objects as objects
 from src.auth.models import Profile
+from src.keys import service as keys
+from src.signed_objects import BadObject
 from src.spaces.models import (
     Space,
     SpaceComment,
@@ -21,7 +25,7 @@ from src.spaces.models import (
     SpaceJoinRequest,
     SpaceMembership,
 )
-from src.spaces.schemas import (
+from src.spaces.schemas_v1 import (
     CommentCountOut,
     CreateCommentRequest,
     CreateSpaceRequest,
@@ -31,6 +35,7 @@ from src.spaces.schemas import (
     UpdateSpaceRequest,
 )
 from src.sync.models import SyncEntry
+from src.tracing.models import SyncAction
 
 _INVITE_TTL_HOURS = 72
 
@@ -173,6 +178,7 @@ async def _space_to_out(
             joined_at=m.joined_at,
             identity_pubkey=pubkey,
             has_space_key=m.wrapped_space_keys is not None,
+            ring_key_number=m.ring_key_number,
             online=str(m.user_id) in online,
         )
         for m, pubkey, display_name, avatar_url in rows
@@ -204,6 +210,8 @@ async def _space_to_out(
         my_wrapped_space_keys=mine.wrapped_space_keys if mine else None,
         my_wrapped_by=mine.wrapped_by if mine else None,
         key_fingerprint=s.key_fingerprint,
+        key_number=s.key_number,
+        list_revision=s.list_revision,
         rekey_requested_at=s.rekey_requested_at,
         members_can_approve=s.members_can_approve,
         i_can_approve=i_can_approve,
@@ -279,6 +287,7 @@ async def add_membership(
     uid: uuid.UUID,
     wrapped_space_keys: str | None = None,
     wrapped_by: uuid.UUID | None = None,
+    admission: tuple[str, str] | None = None,
 ) -> None:
     """Idempotently add `uid` to `s`, resolving the owner's history policy at
     join time (so later policy changes don't retroactively expand what an
@@ -288,7 +297,8 @@ async def add_membership(
     `wrapped_space_keys` is the accept path handing over a ring the inviter
     wrapped before this member existed in the space. Setting it here is what makes
     a new member able to read the space the moment they join, instead of waiting
-    for somebody else's app to be running.
+    for somebody else's app to be running. `admission` is the same for a v3 space: the
+    signed approval and the key wrap, both already checked.
     """
     now = _now_ms()
 
@@ -307,6 +317,9 @@ async def add_membership(
         history_from_ts=None if s.share_history else now,
         joined_at=now,
     )
+    if admission is not None:
+        membership.approval, membership.ring_wrap = admission
+        membership.ring_key_number = s.key_number
     db.add(membership)
     await db.commit()
 
@@ -337,37 +350,20 @@ async def remove_member(
         return False
 
     await db.delete(m)
-    # A departure invalidates the Space Key: clear the other members' wrapped
-    # keyrings so the owner's next reconcile mints a fresh key and redistributes.
-    # Until that lands, members decrypt with the keys they hold in memory —
-    # nothing breaks, they just show `has_space_key=false` briefly. Without this,
-    # the removed member could keep reading new entries forever.
-    #
-    # The owner's own wrap is deliberately left alone, and `rekey_requested_at`
-    # carries the signal instead. The owner's ring lives only in memory, and this
-    # wrap is the only way it survives a restart: clearing it too meant a restart
-    # between the departure and the redistribution destroyed the previous keys,
-    # and with them every entry ever shared in the space.
-    remaining = await db.scalars(select(SpaceMembership).where(SpaceMembership.space_id == space_id))
-    for member in remaining.all():
-        if member.user_id != s.owner_id:
-            member.wrapped_space_keys = None
-            member.wrapped_by = None
-    s.rekey_requested_at = _now_ms()
-    # Any key already wrapped onto a pending invite is now the *previous* key, and
-    # a joiner adopting it would fail the fingerprint check the owner is about to
-    # publish. Drop it: they join without a key and the ordinary distribution path
-    # picks them up, which is the same place they were before invites carried one.
-    pending = await db.scalars(
-        select(SpaceInvite).where(
-            SpaceInvite.space_id == space_id,
-            SpaceInvite.wrapped_space_keys.is_not(None),
-        )
-    )
-    for inv in pending.all():
-        inv.wrapped_space_keys = None
+    await require_rekey(db, s)
     await db.commit()
     return True
+
+
+async def require_rekey(db: AsyncSession, s: Space) -> None:
+    """Ask the owner's app for a new Space Key. Does not commit.
+
+    The members keep their wraps of the current key until `distribute_keys` stores
+    the new one. The person who left also has that key, but the server no longer
+    serves them this space. Without the wraps, a member who restarted while the
+    owner was away could not read the space at all.
+    """
+    s.rekey_requested_at = _now_ms()
 
 
 async def require_owned_space(db: AsyncSession, space_id: uuid.UUID, user_id: str) -> Space:
@@ -401,7 +397,8 @@ async def distribute_keys(
     honoured only from the owner, who is the only one that mints one. A member
     relaying a ring has nothing new to declare, and writing here would let it
     redefine what everyone else verifies against - which is the check that catches
-    a bad ring in the first place.
+    a bad ring in the first place. A member may name the key it relays. If the owner
+    has replaced that key meanwhile, nothing is written.
 
     Nor may a member overwrite a wrap somebody already holds: a non-owner writes
     only onto a member row whose `wrapped_space_keys` is NULL, and never onto the
@@ -416,7 +413,8 @@ async def distribute_keys(
     compute its shared secret against.
     """
     uid = uuid.UUID(user_id)
-    s = await db.scalar(select(Space).where(Space.id == space_id))
+    # Locked, so a member cannot relay the old key just after the owner replaced it.
+    s = await db.scalar(select(Space).where(Space.id == space_id).with_for_update())
     if not s:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Space not found")
 
@@ -429,8 +427,14 @@ async def distribute_keys(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not a member")
 
     is_owner = s.owner_id == uid
-    if is_owner and req.key_fingerprint:
+    another_key = bool(req.key_fingerprint) and req.key_fingerprint != s.key_fingerprint
+    if not is_owner and another_key and s.key_fingerprint:
+        return []
+    if is_owner and another_key:
         s.key_fingerprint = req.key_fingerprint
+        if s.rekey_requested_at is not None:
+            s.rekey_requested_at = None
+            await _drop_old_wraps(db, s)
 
     written: list[uuid.UUID] = []
     for entry in req.wrapped_keyrings:
@@ -448,18 +452,25 @@ async def distribute_keys(
         m.wrapped_by = uid
         written.append(m.user_id)
 
-    # The owner has re-wrapped for whoever needed it, so the departure that owed a
-    # rekey is settled. Only the owner can settle it: a member relaying the old
-    # ring has not rotated anything.
-    if is_owner and s.rekey_requested_at is not None:
-        remaining = (
-            await db.scalars(select(SpaceMembership).where(SpaceMembership.space_id == space_id))
-        ).all()
-        if all(m.wrapped_space_keys is not None for m in remaining):
-            s.rekey_requested_at = None
-
     await db.commit()
     return written
+
+
+async def _drop_old_wraps(db: AsyncSession, s: Space) -> None:
+    """Forget wraps of the key the owner just replaced. Whoever is not in the owner's
+    request is then waiting, and any member with the new key can send it. The owner's
+    own wrap stays: it is their only copy of the older keys across a restart."""
+    await db.execute(
+        update(SpaceMembership)
+        .where(SpaceMembership.space_id == s.id, SpaceMembership.user_id != s.owner_id)
+        .values(wrapped_space_keys=None, wrapped_by=None)
+    )
+    await db.execute(update(SpaceInvite).where(SpaceInvite.space_id == s.id).values(wrapped_space_keys=None))
+
+
+async def next_change_ts(db: AsyncSession) -> int:
+    """This change's place in the one order. Commit straight after (`src/sync/sql.py`)."""
+    return (await db.execute(select(func.next_change_ts()))).scalar_one()
 
 
 async def record_space_removals(
@@ -471,6 +482,7 @@ async def record_space_removals(
     author_id: uuid.UUID,
     removed_by: uuid.UUID,
     server_ts: int,
+    removal: str | None = None,
 ) -> None:
     """Write the durable record that an entry left these spaces.
 
@@ -498,6 +510,7 @@ async def record_space_removals(
                 "author_id": author_id,
                 "removed_by": removed_by,
                 "server_ts": server_ts,
+                "removal": removal,
             }
             for space_id in space_ids
         ]
@@ -509,15 +522,39 @@ async def record_space_removals(
                 "author_id": stmt.excluded.author_id,
                 "removed_by": stmt.excluded.removed_by,
                 "server_ts": stmt.excluded.server_ts,
+                "removal": stmt.excluded.removal,
             },
         )
     )
 
 
+async def check_signed_removal(
+    db: AsyncSession, space_id: uuid.UUID, client_id: str, entry_type: str, user_id: str, text: str
+) -> None:
+    """The removal must name the item it is sent for. Whether the caller may remove it is
+    decided in `remove_entry_from_space`."""
+    author = await db.scalar(
+        select(SyncEntry.user_id).where(
+            SyncEntry.client_id == client_id, SyncEntry.entry_type == entry_type,
+            SyncEntry.space_ids.overlap([space_id]), SyncEntry.format == 3,
+        ).limit(1)
+    )
+    try:
+        gone = objects.removal(text, await keys.identity_of(db, uuid.UUID(user_id)))
+    except BadObject as exc:
+        raise objects.refusal(exc) from exc
+    if (gone.space_id, str(gone.item_id), gone.entry_type) != (space_id, client_id, entry_type) or (
+        author is not None and author != gone.author
+    ):
+        raise objects.refusal(BadObject("a removal of something else"))
+
+
 async def remove_entry_from_space(
-    db: AsyncSession, space_id: uuid.UUID, client_id: str, entry_type: str, user_id: str
-) -> str:
-    """Take a shared entry down from a space. Returns the recorded author id.
+    db: AsyncSession, space_id: uuid.UUID, client_id: str, entry_type: str, user_id: str, device_id: str,
+    signed: str | None = None,
+) -> tuple[str, uuid.UUID]:
+    """Take a shared entry down from a space. Returns the recorded author id and the
+    trace id of the removal. `signed` is the v3 removal, already checked.
 
     Two callers, one effect. The space owner may take down anything in the space
     (moderation); any current member may take down what they themselves shared
@@ -560,6 +597,9 @@ async def remove_entry_from_space(
             SyncEntry.entry_type == entry_type,
             SyncEntry.space_ids.overlap([space_id]),
         )
+        .order_by(SyncEntry.id)
+        # Locked before the change clock is taken; see `src/sync/sql.py`.
+        .with_for_update()
     )
     matched = rows.all()
     if not matched:
@@ -597,8 +637,11 @@ async def remove_entry_from_space(
     # The copy they hold is what answers it, and they already know who wrote it.
     authors = sorted({str(row.user_id) for row in matched})
     author_id = user_id if user_id in authors else authors[0]
-    server_ts = _now_ms()
+    server_ts = await next_change_ts(db)
+    if signed is None and any(row.format == 3 for row in matched):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="unsigned_removal")
     for row in matched:
+        row.shares = {k: v for k, v in row.shares.items() if k != str(space_id)}
         row.space_ids = [sid for sid in row.space_ids if sid != space_id]
         try:
             keys = json.loads(row.wrapped_keys or "{}")
@@ -608,6 +651,14 @@ async def remove_entry_from_space(
             row.wrapped_keys = json.dumps(keys)
         row.server_ts = server_ts
 
+    trace_id = uuid.uuid4()
+    db.add(
+        SyncAction(
+            trace_id=trace_id, at=_now_ms(), user_id=uid, device_id=uuid.UUID(device_id),
+            action="unshare" if author_id == user_id else "moderate", item_id=client_id, entry_type=entry_type,
+            space_ids=[space_id], result="accepted", server_ts=server_ts, size_bytes=0,
+        )
+    )
     # Same transaction as the strip above. Pull's space arm matches on
     # `space_ids`, so the moment that array loses the id the row is invisible to
     # members - this row is the only thing a device that was offline at the time
@@ -620,9 +671,10 @@ async def remove_entry_from_space(
         author_id=uuid.UUID(author_id),
         removed_by=uid,
         server_ts=server_ts,
+        removal=signed,
     )
     await db.commit()
-    return author_id
+    return author_id, trace_id
 
 
 # ── Comments ──────────────────────────────────────────────────────────────────
@@ -646,6 +698,16 @@ async def _require_member(db: AsyncSession, space_id: uuid.UUID, uid: uuid.UUID)
     return s
 
 
+async def _check_signed_comment(db: AsyncSession, space_id: uuid.UUID, uid: uuid.UUID, req: CreateCommentRequest) -> None:
+    key_number = await db.scalar(select(Space.key_number).where(Space.id == space_id))
+    with objects.refusing_bad():
+        c = objects.comment(req.encrypted_body, await keys.identity_of(db, uid))
+        if (c.space_id, c.id, str(c.item_id), c.entry_type) != (space_id, req.id, req.client_id, req.entry_type):
+            raise BadObject("a comment for something else")
+    if c.key_number != key_number:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="stale_space_key")
+
+
 async def add_comment(
     db: AsyncSession, space_id: uuid.UUID, user_id: str, req: CreateCommentRequest
 ) -> SpaceComment:
@@ -659,7 +721,12 @@ async def add_comment(
     uid = uuid.UUID(user_id)
     await _require_member(db, space_id, uid)
 
+    if req.format == 3:
+        keys.require_enabled()
+        await _check_signed_comment(db, space_id, uid, req)
     row = SpaceComment(
+        id=req.id or uuid.uuid4(),
+        format=req.format,
         space_id=space_id,
         client_id=req.client_id,
         entry_type=req.entry_type,
@@ -669,7 +736,12 @@ async def add_comment(
         created_at=_now_ms(),
     )
     db.add(row)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        # Its id is inside the signed comment, so a second one is a replay or a retry.
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="comment_exists") from exc
     await db.refresh(row)
     return row
 
