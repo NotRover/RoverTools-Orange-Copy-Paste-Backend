@@ -1,7 +1,7 @@
 import uuid
 
-from sqlalchemy import BigInteger, Boolean, String, Text
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy import BigInteger, Boolean, SmallInteger, String, Text, UniqueConstraint
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -10,6 +10,7 @@ from src.database import Base
 
 class SyncEntry(Base):
     __tablename__ = "sync_entries"
+    __table_args__ = (UniqueConstraint("user_id", "client_id", "entry_type", name="uniq_client_entry"),)
 
     # Indexed with entry_type (see migration 0013): push checks whether another
     # account already holds this client_id in a space it is writing into.
@@ -43,6 +44,26 @@ class SyncEntry(Base):
     # Blob-backed content (images / files)
     blob_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     blob_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    # The trace of the last change to this row, so a device that gets it from a pull
+    # confirms the same action a live update would have carried.
+    trace_id: Mapped[uuid.UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+
+    # 3 when the row is a signed v3 item. `record` is then the author's signed record or
+    # tombstone, `version` the number inside it, and `shares` one signed share a space.
+    format: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=2, server_default="2")
+    version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    record: Mapped[str | None] = mapped_column(Text, nullable=True)
+    shares: Mapped[dict[str, str]] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
+
+
+class SyncClock(Base):
+    """One row: the last change number handed out. See `src/sync/sql.py`."""
+
+    __tablename__ = "sync_clock"
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    last: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
 class SyncCursor(Base):

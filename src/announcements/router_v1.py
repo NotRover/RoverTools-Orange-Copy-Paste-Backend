@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import realtime as rt
 from src.announcements import service
-from src.announcements.schemas import (
+from src.announcements.schemas_v1 import (
     AnnouncementCreateRequest,
     AnnouncementCreateResponse,
     AnnouncementListResponse,

@@ -1,38 +1,42 @@
 import json
+import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import HTTPException, status
 from sqlalchemy import Select, and_, func, or_, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from src.blobs import service as blobs_service
-from src.blobs.models import Blob
-from src.spaces.service import record_space_removals
-from src.config import settings
+from src import metrics, operating_settings
+from src import signed_objects as objects
+from src.accounts import service as accounts
+from src.blobs import service as blobs
+from src.blobs.schemas_v1 import ConfirmUploadBody
+from src.keys import service as keys
+from src.signed_objects import BadObject, Identity
 from src.spaces.models import SpaceEntryRemoval, SpaceMembership
 from src.sync.models import SyncCursor, SyncEntry
-from src.sync.schemas import (
+from src.sync.schemas_v1 import (
     AcceptedEntry,
     BreakdownOut,
     ConflictEntry,
     PushEntry,
     SyncEntryOut,
 )
+from src.tracing.catalogue import log_step
+from src.tracing.models import SyncAction
 
-# Namespace for the two-key `pg_advisory_xact_lock(ns, hashtext(user_id))` a push
-# takes. Arbitrary and stable; it only has to differ from other two-key users.
-_PUSH_LOCK_NAMESPACE = 0x5EC5
 # Tombstone rows an account may hold, as a multiple of the live-row cap.
 _TOMBSTONE_CAP_FACTOR = 3
-
-
-def _now_ms() -> int:
-    return int(datetime.now(UTC).timestamp() * 1000)
+# The refusals no retry can fix. `sync_push` raises them, which undoes the batch.
+_FATAL = ("not_a_member", "invalid_blob", "unsigned_removal")
+# How long a record of "this item left this space" is kept. A device away for longer
+# is told its removals are incomplete, so it can compare its whole list instead.
+REMOVAL_RETENTION_MS = 90 * 24 * 3600 * 1000
 
 
 @dataclass(frozen=True)
@@ -42,340 +46,242 @@ class Withdrawal:
     client_id: str
     entry_type: str
     space_ids: list[str]
+    trace_id: uuid.UUID
+    removals: dict[str, str]
 
 
-@dataclass
-class _Room:
-    """What is left of the account's two row budgets within one push."""
-
-    live: int
-    tombstones: int
+@dataclass(frozen=True)
+class PushResult:
+    accepted: list[AcceptedEntry]
+    conflicts: list[ConflictEntry]
+    withdrawals: list[Withdrawal]
+    # The accepted rows as stored, ready to send to other devices.
+    saved: list[SyncEntryOut]
 
 
 # ── Push ──────────────────────────────────────────────────────────────────────
 
 
 async def push_entries(
-    db: AsyncSession,
-    user_id: str,
-    device_id: str,
-    entries: list[PushEntry],
-) -> tuple[list[AcceptedEntry], list[ConflictEntry], list[Withdrawal]]:
-    """Third return value: entries that left a space in this push.
+    db: AsyncSession, user_id: str, device_id: str, entries: list[PushEntry]
+) -> PushResult:
+    """Save a batch, all or nothing on a body no retry can fix.
 
-    Fan-out only reaches the spaces an entry still carries, and pull matches on
-    the same array — so without this, un-sharing is silent and every member
-    keeps their copy forever.
+    The rules live in the `sync_push` database function (`src/sync/sql.py`), so a
+    save is one round trip. Every action is in the action log when this returns,
+    refused ones included.
 
-    One transaction for the whole batch, committed once at the end. That is
-    what makes the per-user advisory lock below mean anything (a transaction
-    lock is released at the first commit), and it means a batch refused with a
-    422 part of the way through leaves nothing behind.
+    Raises 422 (`not_a_member`, `invalid_blob`) with nothing saved.
     """
-    accepted: list[AcceptedEntry] = []
-    conflicts: list[ConflictEntry] = []
-    withdrawals: list[Withdrawal] = []
-    uid = uuid.UUID(user_id)
-    did = uuid.UUID(device_id)
-
-    # Serialises concurrent pushes from one account, so two of them cannot both
-    # read the same count and each take the last free slot. Two-key form, so it
-    # sits in its own namespace apart from the maintenance loop's one-key lock.
-    await db.execute(
-        text("SELECT pg_advisory_xact_lock(:ns, hashtext(:uid))"),
-        {"ns": _PUSH_LOCK_NAMESPACE, "uid": user_id},
-    )
-
-    # Counted once per push, not once per entry: the numbers only move by what
-    # this loop writes, which it tracks itself.
-    held = await db.scalar(
-        select(func.count())
-        .select_from(SyncEntry)
-        .where(SyncEntry.user_id == uid, SyncEntry.deleted_at.is_(None))
-    )
-    buried = await db.scalar(
-        select(func.count())
-        .select_from(SyncEntry)
-        .where(SyncEntry.user_id == uid, SyncEntry.deleted_at.is_not(None))
-    )
-    room = _Room(
-        live=settings.max_entries_per_user - (held or 0),
-        tombstones=settings.max_entries_per_user * _TOMBSTONE_CAP_FACTOR - (buried or 0),
-    )
-
-    for entry in entries:
+    if not entries:
+        return PushResult([], [], [], [])
+    entries = [e if e.trace_id else e.model_copy(update={"trace_id": uuid.uuid4()}) for e in entries]
+    started = time.perf_counter()
+    signed = await _check_signed(db, user_id, entries)
+    limit = (await accounts.standing(db, user_id)).limits["max_entries_per_user"]
+    if db.in_transaction() and isinstance(db.bind, AsyncEngine):
+        await db.rollback()  # ends the lookup's read, so the save below can run on its own
+    try:
         try:
-            result, dropped = await _upsert_entry(db, uid, did, entry, room)
-        except HTTPException:
-            # Nothing from this batch survives a refusal, including the rows
-            # already flushed ahead of the one that failed.
-            await db.rollback()
+            rows = await _call_push(db, user_id, device_id, entries, signed, limit)
+        except DBAPIError as exc:
+            if _refusal(exc) != "invalid_blob" or not await _confirm_files(db, user_id, entries):
+                raise
+            rows = await _call_push(db, user_id, device_id, entries, signed, limit)
+    except DBAPIError as exc:
+        await db.rollback()
+        reason = _refusal(exc)
+        if reason is None:
             raise
-        if isinstance(result, AcceptedEntry):
-            accepted.append(result)
-            if dropped:
-                withdrawals.append(
-                    Withdrawal(
-                        client_id=entry.client_id,
-                        entry_type=entry.entry_type,
-                        space_ids=[str(s) for s in dropped],
-                    )
-                )
-        else:
-            conflicts.append(result)
+        await _log_refused_batch(db, user_id, device_id, entries, reason)
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=reason) from exc
+    metrics.push_ms.observe((time.perf_counter() - started) * 1000, stage="save")
 
-    await db.commit()
-    return accepted, conflicts, withdrawals
-
-
-async def _upsert_entry(
-    db: AsyncSession,
-    user_id: uuid.UUID,
-    device_id: uuid.UUID,
-    entry: PushEntry,
-    room: _Room,
-) -> tuple[AcceptedEntry | ConflictEntry, list[uuid.UUID]]:
-    """Write one entry into the push's transaction. Does not commit.
-
-    Updates ``room`` in place when the write takes a live or a tombstone slot,
-    so the caller's budgets stay honest across a batch without counting the
-    table again.
-
-    Raises 422 (`not_a_member`, `invalid_blob`) rather than returning a
-    conflict: those are bodies no retry can fix, and the client pushes one entry
-    per request.
-    """
-    # Checked before the lookup: an oversized row is refused whether it would be
-    # an insert or an update, and refusing costs nothing.
-    #
-    # Both ciphertext fields, each against the ceiling on its own rather than as
-    # a sum: metadata is a couple of hundred bytes in practice, and charging it
-    # against the content budget would put the client's own limit - derived from
-    # this number - a few bytes off and refuse rows that should have fit.
-    if (
-        len(entry.encrypted_content) > settings.max_entry_bytes
-        or len(entry.encrypted_metadata or "") > settings.max_entry_bytes
-    ):
-        return ConflictEntry(client_id=entry.client_id, reason="entry_too_large"), []
-
-    existing = await db.scalar(
-        select(SyncEntry).where(
-            SyncEntry.user_id == user_id,
-            SyncEntry.client_id == entry.client_id,
-            SyncEntry.entry_type == entry.entry_type,
+    out = PushResult([], [], [], [])
+    for entry, row in zip(entries, rows, strict=True):
+        action = "delete" if entry.deleted_at is not None else "save"
+        result = "refused" if row["reason"] else "accepted"
+        metrics.sync_results.inc(action=action, result=result, reason=row["reason"] or "")
+        log_step(
+            result, trace_id=row["trace_id"], user_id=user_id, device_id=device_id, action=action,
+            item_id=entry.client_id, entry_type=entry.entry_type, space_ids=[str(s) for s in entry.space_ids],
+            reason=row["reason"], server_ts=row["server_ts"], ms=entry.ms,
         )
-    )
-
-    # Nobody decrypts a tombstone, so it keeps no ciphertext, no key envelope
-    # and no blob. Storing what the client sent would make deleted rows - which
-    # the live-row cap does not count - a free place to park `max_entry_bytes`
-    # per row.
-    tombstone = entry.deleted_at is not None
-    content = "" if tombstone else entry.encrypted_content
-    metadata = None if tombstone else entry.encrypted_metadata
-    wrapped_keys = "{}" if tombstone else entry.wrapped_keys
-    blob_key = None if tombstone else entry.blob_key
-    blob_size = None if tombstone else entry.blob_size
-
-    # Spaces this push puts the entry *into*: all of them on an insert, and on
-    # an update only the ones the row does not already carry. A tombstone keeps
-    # the row's spaces so the delete reaches the same members, and the author
-    # may have left one of them since - that must not stop the delete.
-    already = set(existing.space_ids or []) if existing else set()
-    added = [s for s in entry.space_ids if s not in already]
-    if added:
-        await _require_memberships(db, user_id, added)
-
-    if blob_key is not None and (existing is None or existing.blob_key != blob_key):
-        await _require_own_blob(db, user_id, blob_key)
-
-    server_ts = _now_ms()
-
-    if existing:
-        # Tombstone always wins
-        incoming_tombstone = tombstone and existing.deleted_at is None
-        if not incoming_tombstone and entry.updated_at <= existing.updated_at:
-            return ConflictEntry(client_id=entry.client_id, reason="stale_update"), []
-
-        # The insert rule, applied to the spaces this update adds: sharing a row
-        # this account holds into a space where another account already holds
-        # the same entry is the same impersonation as inserting it there.
-        if added and await _belongs_to_someone_else(db, user_id, entry, added):
-            return ConflictEntry(client_id=entry.client_id, reason="not_your_entry"), []
-
-        # Bringing a deleted row back takes a live slot, as an insert does.
-        # Without this the live cap was the tombstone cap plus one update each.
-        revived = existing.deleted_at is not None and not tombstone
-        if revived and room.live <= 0:
-            return ConflictEntry(client_id=entry.client_id, reason="account_full"), []
-
-        # Spaces this push takes the entry out of. A tombstone keeps its spaces
-        # so it can fan out as a delete, so this only ever fires on un-share.
-        dropped = [s for s in (existing.space_ids or []) if s not in entry.space_ids]
-
-        # The row is about to stop pointing at its current blob, either because
-        # this push carries a new one (every image re-push uploads a fresh
-        # object) or because it is a tombstone. Nothing else references it, so
-        # release it - otherwise it occupies the user's quota forever with no
-        # way to reclaim it.
-        superseded_blob = existing.blob_key if existing.blob_key != blob_key else None
-
-        # The device that wrote it *last*, not the one that created it. Clients
-        # suppress their own echo by comparing this to their device id, and a
-        # row that kept its creator forever came back attributed to whichever
-        # device first pushed it - so a tombstone pushed today by a device that
-        # signed in since was not recognised as its own, and the client applied
-        # its own deletion to its own local copy.
-        existing.device_id = device_id
-        existing.encrypted_content = content
-        existing.encrypted_metadata = metadata
-        existing.updated_at = entry.updated_at
-        existing.server_ts = server_ts
-        existing.deleted_at = entry.deleted_at
-        existing.pinned = entry.pinned
-        existing.blob_key = blob_key
-        existing.blob_size = blob_size
-        existing.space_ids = entry.space_ids
-        existing.wrapped_keys = wrapped_keys
-        if revived:
-            room.live -= 1
-            room.tombstones += 1
-        if superseded_blob:
-            await blobs_service.release_blob(db, user_id, superseded_blob)
-        # Same transaction as the strip. The event this push triggers reaches
-        # whoever is connected; this is what a member who was offline reads
-        # later, and pull cannot infer it because the row no longer carries the
-        # space id it would have to match on.
-        #
-        # `removed_by` is the author here by construction - this path is a push
-        # from the owner of the entry, so un-sharing is always self-inflicted.
-        # The moderation case goes through `remove_entry_from_space` instead and
-        # records whoever took it down.
-        if dropped:
-            await record_space_removals(
-                db,
-                space_ids=dropped,
-                client_id=entry.client_id,
-                entry_type=entry.entry_type,
-                author_id=user_id,
-                removed_by=user_id,
-                server_ts=server_ts,
+        if row["reason"]:
+            current = None
+            if row["reason"] == "newer_version":
+                current = await _own_entry(db, uuid.UUID(user_id), entry)
+            out.conflicts.append(ConflictEntry(client_id=entry.client_id, reason=row["reason"], current=current))
+            continue
+        out.accepted.append(
+            AcceptedEntry(client_id=entry.client_id, server_id=row["id"], server_ts=row["server_ts"])
+        )
+        if row["dropped"]:
+            out.withdrawals.append(
+                Withdrawal(entry.client_id, entry.entry_type, row["dropped"], uuid.UUID(row["trace_id"]), entry.removals)
             )
-        await db.flush()
-        return AcceptedEntry(client_id=entry.client_id, server_id=existing.id, server_ts=server_ts), dropped
-
-    if await _belongs_to_someone_else(db, user_id, entry, entry.space_ids):
-        return ConflictEntry(client_id=entry.client_id, reason="not_your_entry"), []
-
-    # A full account can still be edited and emptied - the update path above is
-    # already past this point, so changes to rows that exist keep working. A new
-    # tombstone is let through a full account too: it is the very thing that
-    # frees space, and refusing it broke "remove from my devices" for a received
-    # entry at quota - that hide is a brand-new tombstone row. Tombstones have a
-    # budget of their own instead (`_TOMBSTONE_CAP_FACTOR` times the live cap),
-    # so they are not an unmetered way to create rows.
-    if tombstone:
-        if room.tombstones <= 0:
-            return ConflictEntry(client_id=entry.client_id, reason="account_full"), []
-    elif room.live <= 0:
-        return ConflictEntry(client_id=entry.client_id, reason="account_full"), []
-
-    new_entry = SyncEntry(
-        client_id=entry.client_id,
-        user_id=user_id,
-        device_id=device_id,
-        entry_type=entry.entry_type,
-        kind=entry.kind,
-        encrypted_content=content,
-        encrypted_metadata=metadata,
-        created_at=entry.created_at,
-        updated_at=entry.updated_at,
-        server_ts=server_ts,
-        deleted_at=entry.deleted_at,
-        pinned=entry.pinned,
-        blob_key=blob_key,
-        blob_size=blob_size,
-        space_ids=entry.space_ids,
-        wrapped_keys=wrapped_keys,
-    )
-    db.add(new_entry)
-    await db.flush()
-    if tombstone:
-        room.tombstones -= 1
-    else:
-        room.live -= 1
-    return AcceptedEntry(client_id=entry.client_id, server_id=new_entry.id, server_ts=server_ts), []
-
-
-async def _require_memberships(db: AsyncSession, user_id: uuid.UUID, space_ids: list[uuid.UUID]) -> None:
-    """Refuse a push that puts an entry into a space the caller is not in.
-
-    `space_ids` is the fan-out target list and what pull's space arm matches
-    on, so without this any account could publish into any space whose id it
-    had seen. The detail names nothing about which space failed or why: a space
-    the caller was removed from and one that never existed read the same.
-    """
-    held = set(
-        (
-            await db.scalars(
-                select(SpaceMembership.space_id).where(
-                    SpaceMembership.user_id == user_id,
-                    SpaceMembership.space_id.in_(space_ids),
-                )
+        gone = entry.deleted_at is not None
+        out.saved.append(
+            SyncEntryOut(
+                id=row["id"], client_id=entry.client_id, user_id=uuid.UUID(user_id),
+                device_id=uuid.UUID(device_id), entry_type=entry.entry_type, kind=row["kind"],
+                encrypted_content="" if gone else entry.encrypted_content,
+                encrypted_metadata=None if gone else entry.encrypted_metadata,
+                created_at=row["created_at"], updated_at=row["updated_at"], server_ts=row["server_ts"],
+                deleted_at=entry.deleted_at, pinned=entry.pinned, space_ids=entry.space_ids,
+                wrapped_keys="{}" if gone else entry.wrapped_keys,
+                blob_key=None if gone else entry.blob_key, blob_size=None if gone else entry.blob_size,
+                trace_id=row["trace_id"], format=entry.format, version=row["version"], record=entry.record,
+                shares=entry.shares,
             )
-        ).all()
-    )
-    if any(s not in held for s in space_ids):
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="not_a_member")
+        )
+    return out
 
 
-async def _require_own_blob(db: AsyncSession, user_id: uuid.UUID, blob_key: str) -> None:
-    """A row may only point at a blob this account uploaded and confirmed.
+def _refusal(exc: DBAPIError) -> str | None:
+    return next((r for r in _FATAL if f"sync_push:{r}" in str(exc.orig)), None)
 
-    Download access follows the entry (`_shares_space_with_blob`), so a row
-    naming another account's key would otherwise be a way to read it.
+
+def _check_record(entry: PushEntry, signer: Identity) -> dict:
+    """Check one pushed item against its own signed record. Returns what `sync_push`
+    needs that only the record knows.
+
+    The plain fields beside the record exist for routing. They have to agree with it,
+    or the server would show members one thing and the signature say another.
     """
-    owned = await db.scalar(
-        select(Blob.key).where(Blob.key == blob_key, Blob.user_id == user_id, Blob.confirmed.is_(True))
-    )
-    if owned is None:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="invalid_blob")
+    if entry.record is None:
+        raise BadObject("no signed record")
+    r = objects.item_record(entry.record, signer)
+    if (str(r.item_id), r.entry_type, r.created_at, r.updated_at) != (
+        entry.client_id, entry.entry_type, entry.created_at, entry.updated_at
+    ) or r.deleted != (entry.deleted_at is not None):
+        raise BadObject("the record is for something else")
+    if not r.deleted:
+        if (r.kind, r.pinned, r.file_size) != (entry.kind, entry.pinned, entry.blob_size or 0):
+            raise BadObject("the record does not match")
+        if r.content_hash != objects.content_hash(objects.decode(entry.encrypted_content)):
+            raise BadObject("content does not match its hash")
+        if r.metadata_hash != objects.metadata_hash(objects.decode(entry.encrypted_metadata or "")):
+            raise BadObject("metadata does not match its hash")
+    keys = {}
+    if set(entry.shares) != ({str(s) for s in entry.space_ids} if not r.deleted else set()):
+        raise BadObject("one share for each space")
+    for space_id, share in entry.shares.items():
+        s = objects.share(share, signer)
+        if (str(s.space_id), s.item_id, s.entry_type, s.key_commitment) != (
+            space_id, r.item_id, r.entry_type, r.key_commitment
+        ):
+            raise BadObject("a share for something else")
+        keys[space_id] = s.key_number
+    for space_id, removal in entry.removals.items():
+        gone = objects.removal(removal, signer)
+        if (str(gone.space_id), gone.author, gone.item_id, gone.entry_type) != (
+            space_id, signer.user_id, r.item_id, r.entry_type
+        ):
+            raise BadObject("a removal of something else")
+    return {"version": r.version, "base_version": r.base_version, "share_keys": keys}
 
 
-async def _belongs_to_someone_else(
-    db: AsyncSession, user_id: uuid.UUID, entry: PushEntry, space_ids: list[uuid.UUID]
-) -> bool:
-    """Whether this push would plant a rival copy of somebody else's entry.
+async def _check_signed(db: AsyncSession, user_id: str, entries: list[PushEntry]) -> list[dict[str, Any]]:
+    """What the signed records add to each entry. Empty for v2 entries.
 
-    Rows are keyed `(user_id, client_id, entry_type)`, so a push of an entry the
-    caller did not write cannot overwrite the author's row - it inserts a second
-    one carrying the same `client_id`. Both then fan out to the space, and every
-    member has two rows claiming to be the same entry. Clients collapse them onto
-    one item, so the practical result is that the author's text and name are
-    replaced by whoever pushed last (client bug #8).
-
-    `space_ids` is what this push adds: every space on an insert, and on an
-    update only the spaces the row did not carry before.
-
-    The space overlap is what keeps this from rejecting honest pushes. Client ids
-    are UUIDv4, so two accounts holding one is not chance - but one *person* with
-    two accounts and the same local history is real, and their entries collide by
-    construction. Nobody is impersonated unless the two rows meet in a space, so
-    that is exactly where this refuses.
+    422 `bad_object` for the whole batch: only a broken or hostile app sends one.
     """
-    if not space_ids:
+    if all(e.format == 2 for e in entries):
+        return [{} for _ in entries]
+    keys.require_enabled()
+    signer = await keys.identity_of(db, uuid.UUID(user_id))
+    with objects.refusing_bad():
+        return [_check_record(e, signer) if e.format == 3 else {} for e in entries]
+
+
+async def _confirm_files(db: AsyncSession, user_id: str, entries: list[PushEntry]) -> bool:
+    """Confirm the files this batch names, so an app may skip the confirm request.
+
+    True when the push is worth another try. The checks are `confirm-upload`'s own.
+    """
+    await db.rollback()
+    keys = {e.blob_key for e in entries if e.blob_key and e.deleted_at is None}
+    try:
+        for key in keys:
+            await blobs.confirm_upload(db, user_id, ConfirmUploadBody(blob_key=key))
+    except HTTPException as exc:
+        await db.rollback()
+        if exc.status_code == status.HTTP_402_PAYMENT_REQUIRED:
+            raise
         return False
-    rival = await db.scalar(
-        select(SyncEntry.id)
-        .where(
+    return bool(keys)
+
+
+def removals_incomplete(after_ts: int) -> bool:
+    return 0 < after_ts < int(time.time() * 1000) - REMOVAL_RETENTION_MS
+
+
+async def _call_push(
+    db: AsyncSession, user_id: str, device_id: str, entries: list[PushEntry],
+    signed: list[dict[str, Any]], max_entries: int,
+) -> list[dict[str, Any]]:
+    # A single statement needs no BEGIN and COMMIT of its own, which on a distant
+    # database is two round trips saved. Only when nothing has opened a transaction
+    # on this session yet.
+    if not db.in_transaction() and isinstance(db.bind, AsyncEngine):
+        await db.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
+    rows = await db.scalar(
+        text(
+            "SELECT sync_push(CAST(:uid AS uuid), CAST(:did AS uuid), "
+            "CAST(:entries AS jsonb), CAST(:limits AS jsonb))"
+        ),
+        {
+            "uid": user_id,
+            "did": device_id,
+            "entries": json.dumps(
+                [{**e.model_dump(mode="json"), **extra} for e, extra in zip(entries, signed, strict=True)]
+            ),
+            "limits": json.dumps(
+                {
+                    "max_entries": max_entries,
+                    "max_tombstones": max_entries * _TOMBSTONE_CAP_FACTOR,
+                    "accept_v2": operating_settings.get("accept_v2_writes"),
+                    "max_entry_bytes": operating_settings.get_int("max_entry_bytes"),
+                }
+            ),
+        },
+    )
+    await db.commit()
+    return json.loads(rows) if isinstance(rows, str) else rows
+
+
+async def _log_refused_batch(
+    db: AsyncSession, user_id: str, device_id: str, entries: list[PushEntry], reason: str
+) -> None:
+    """The exception undid the action log along with everything else."""
+    now = int(time.time() * 1000)
+    for entry in entries:
+        action = "delete" if entry.deleted_at is not None else "save"
+        db.add(
+            SyncAction(
+                trace_id=entry.trace_id, at=now, user_id=uuid.UUID(user_id), device_id=uuid.UUID(device_id),
+                action=action, item_id=entry.client_id, entry_type=entry.entry_type,
+                space_ids=entry.space_ids, result="refused", reason=reason, ms=entry.ms,
+            )
+        )
+        metrics.sync_results.inc(action=action, result="refused", reason=reason)
+        log_step(
+            "refused", trace_id=str(entry.trace_id), user_id=user_id, device_id=device_id,
+            action=action, item_id=entry.client_id, entry_type=entry.entry_type, reason=reason,
+        )
+    await db.commit()
+
+
+async def _own_entry(db: AsyncSession, uid: uuid.UUID, entry: PushEntry) -> SyncEntryOut | None:
+    row = await db.scalar(
+        select(SyncEntry).where(
+            SyncEntry.user_id == uid,
             SyncEntry.client_id == entry.client_id,
             SyncEntry.entry_type == entry.entry_type,
-            SyncEntry.user_id != user_id,
-            SyncEntry.space_ids.overlap(space_ids),
         )
-        .limit(1)
     )
-    return rival is not None
+    return SyncEntryOut.model_validate(row) if row else None
 
 
 # ── Pull ──────────────────────────────────────────────────────────────────────
@@ -387,6 +293,7 @@ async def pull_entries(
     after_ts: int,
     limit: int,
     entry_type: str,
+    max_format: int = 2,
 ) -> tuple[list[SyncEntryOut], list[SpaceEntryRemoval], int | None]:
     uid = uuid.UUID(user_id)
 
@@ -411,7 +318,8 @@ async def pull_entries(
             arm = and_(arm, SyncEntry.server_ts >= m.history_from_ts)
         visible.append(arm)
 
-    q = select(SyncEntry).where(or_(*visible))
+    # An app that cannot read v3 is not sent any. It pulls from the start once updated.
+    q = select(SyncEntry).where(or_(*visible), SyncEntry.format <= max_format)
     if entry_type in ("clipboard", "note"):
         q = q.where(SyncEntry.entry_type == entry_type)
 
@@ -441,7 +349,8 @@ def entry_view(row: SyncEntry, reader: uuid.UUID, reader_spaces: set[uuid.UUID])
     except json.JSONDecodeError:
         keys = {}
     kept = {str(s): keys[str(s)] for s in shown if str(s) in keys} if isinstance(keys, dict) else {}
-    return out.model_copy(update={"space_ids": shown, "wrapped_keys": json.dumps(kept)})
+    shares = {str(s): row.shares[str(s)] for s in shown if str(s) in row.shares}
+    return out.model_copy(update={"space_ids": shown, "wrapped_keys": json.dumps(kept), "shares": shares})
 
 
 def merge_cursors(entries_next: int | None, removals_next: int | None) -> int | None:

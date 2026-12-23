@@ -9,9 +9,9 @@ from httpx import AsyncClient
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from src.settings import service
-from src.settings.models import UserSettings
-from src.settings.schemas import SettingsPutRequest, SettingsPutResponse
+from src.user_settings import service
+from src.user_settings.models import UserSettings
+from src.user_settings.schemas_v1 import SettingsPutRequest, SettingsPutResponse
 
 URL = "/api/v1/settings"
 _NO_BASE = object()

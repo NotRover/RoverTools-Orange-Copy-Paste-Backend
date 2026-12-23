@@ -5,7 +5,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.announcements.models import Announcement
-from src.announcements.schemas import AnnouncementCreateRequest, AnnouncementOut
+from src.announcements.schemas_v1 import AnnouncementCreateRequest, AnnouncementOut
 from src.auth.models import Profile
 
 # How far back a fresh device is told about. A first launch should arrive with

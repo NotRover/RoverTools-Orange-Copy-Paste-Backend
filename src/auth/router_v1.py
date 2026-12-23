@@ -16,11 +16,11 @@ from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import realtime as rt
-from src.auth import schemas, service
+from src.auth import schemas_v1 as schemas, service
 from src.database import get_db
 from src.dependencies import (
     forget_device,
-    get_current_claims,
+    get_active_claims,
     get_current_user_id,
     get_current_user_only,
     get_redis,
@@ -44,7 +44,7 @@ async def bootstrap(
     request: Request,
     body: schemas.BootstrapRequest,
     db: AsyncSession = Depends(get_db),
-    claims: dict = Depends(get_current_claims),
+    claims: dict = Depends(get_active_claims),
 ):
     """Idempotently ensure a profile exists and return the KDF salt plus the
     wrapped-UMK envelope (if set) the client needs to unlock its data. Called
@@ -83,7 +83,7 @@ async def set_wrapped_umk(
     body: schemas.SetWrappedUmkRequest,
     x_umk_proof: UmkProof = None,
     db: AsyncSession = Depends(get_db),
-    claims: dict = Depends(get_current_claims),
+    claims: dict = Depends(get_active_claims),
 ):
     """Store the password-wrapped UMK envelope for the current account.
 

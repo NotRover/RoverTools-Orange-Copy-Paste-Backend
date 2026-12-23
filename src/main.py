@@ -8,22 +8,21 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
-from src import background, realtime
-from src.admin.router import admin_router, discovery_router, probe_router
-from src.auth.router import router as auth_router
-from src.blobs.router import router as blobs_router
+from src import background, realtime, operating_settings
+from src.sync import sql as _sync_sql  # noqa: F401 - registers the functions for create_all
+from src.api.v1 import router as v1_router
+from src.admin.router import discovery_router, probe_router
 from src.config import settings
-from src.announcements.router import router as announcements_router
-from src.spaces.invites import router as invites_router
-from src.spaces.router import router as spaces_router
 from src.limiter import limiter
-from src.middleware import BodySizeLimitMiddleware, SecurityHeadersMiddleware
+from src.logs import setup_logging
+from src.middleware import BodySizeLimitMiddleware, RequestLogMiddleware, SecurityHeadersMiddleware
 from src.redis_client import close_redis_pool, get_redis_pool
-from src.settings.router import router as settings_router
-from src.sync.router import router as sync_router
+from src.tracing import service as tracing
 from src.web.router import router as web_router
-from src.version import API_PREFIX, SERVICE_VERSION
+from src.version import SERVICE_VERSION
 
+
+setup_logging(settings.log_level)
 
 # ── OpenAPI tag descriptions ────────────────────────────────────────────────────
 OPENAPI_TAGS = [
@@ -44,8 +43,10 @@ OPENAPI_TAGS = [
     {"name": "ops", "description": "Unversioned infrastructure probes: `/internal/healthz` (public) and "
      "`/internal/metrics` (Prometheus, admin key), plus the public discovery route "
      "`/.well-known/orange-copy-paste.json`."},
-    {"name": "admin", "description": "Versioned management API under `/internal/v1` (requires `X-Admin-Key`): "
-     "stats and user administration."},
+    {"name": "admin", "description": "Versioned management API under `/internal/v1` (named admins, or `X-Admin-Key`): "
+     "users, plans, settings, the audit log, traces and stats."},
+    {"name": "keys", "description": "An account's public identity, and its own pins and settings, sealed by the app."},
+    {"name": "account", "description": "The caller's plan, and the server settings the app should follow."},
 ]
 
 
@@ -55,11 +56,13 @@ async def lifespan(app: FastAPI):
     stop = asyncio.Event()
     pubsub_task = asyncio.create_task(realtime.start_listener(settings.redis_url))
     maintenance_task = asyncio.create_task(background.run_maintenance(stop))
+    trace_task = asyncio.create_task(tracing.run_flusher(stop))
+    config_task = asyncio.create_task(operating_settings.run_refresher(stop))
     try:
         yield
     finally:
         stop.set()
-        for task in (pubsub_task, maintenance_task):
+        for task in (pubsub_task, maintenance_task, trace_task, config_task):
             task.cancel()
             try:
                 await task
@@ -116,14 +119,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ── Versioned product API (/api/v1) ─────────────────────────────────────────────
-app.include_router(auth_router, prefix=API_PREFIX)
-app.include_router(sync_router, prefix=API_PREFIX)
-app.include_router(settings_router, prefix=API_PREFIX)
-app.include_router(blobs_router, prefix=API_PREFIX)
-app.include_router(spaces_router, prefix=API_PREFIX)
-app.include_router(invites_router, prefix=API_PREFIX)
-app.include_router(announcements_router, prefix=API_PREFIX)
+# ── Request log ───────────────────────────────────────────────────────────────
+# Added last, so it is outermost and sees every refusal the others make.
+app.add_middleware(RequestLogMiddleware)
+
+# ── Versioned API (/api/v1 and /internal/v1) ───────────────────────────────────
+app.include_router(v1_router)
 
 # ── WebSocket ─────────────────────────────────────────────────────────────────
 app.include_router(realtime.router)
@@ -131,7 +132,6 @@ app.include_router(realtime.router)
 # ── Human-facing pages (unversioned: people paste these links) ──────────────────
 app.include_router(web_router)
 
-# ── Internal: unversioned probes + versioned admin API ──────────────────────────
+# ── Internal: unversioned probes ──────────────────────────
 app.include_router(probe_router)
 app.include_router(discovery_router)
-app.include_router(admin_router)

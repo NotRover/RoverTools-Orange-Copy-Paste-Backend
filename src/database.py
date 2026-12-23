@@ -1,7 +1,13 @@
+import time
 from collections.abc import AsyncGenerator
 
+from sqlalchemy import event
+from sqlalchemy.engine.interfaces import DBAPIConnection
+from sqlalchemy.exc import DisconnectionError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
+
+from sqlalchemy.pool import ConnectionPoolEntry
 
 from src.config import settings
 
@@ -23,10 +29,36 @@ engine = create_async_engine(
     settings.database_url,
     pool_size=5,
     max_overflow=10,
-    pool_pre_ping=True,
     echo=settings.sql_echo_enabled,
+    # A failed statement's error text would otherwise print its parameters, and
+    # those are ciphertext, emails and wrapped keys.
+    hide_parameters=True,
     connect_args=_connect_args(settings.database_url),
 )
+
+# A connection idle this long is tested before it is used. `pool_pre_ping` tests
+# every time, which adds a round trip to every request; a connection used a moment
+# ago is not the one a pooler or a firewall has dropped.
+_PING_AFTER_IDLE_SECONDS = 20
+
+
+@event.listens_for(engine.sync_engine, "checkin")
+def _note_idle_since(_dbapi_connection: object, record: ConnectionPoolEntry) -> None:
+    record.info["idle_since"] = time.monotonic()
+
+
+@event.listens_for(engine.sync_engine, "checkout")
+def _ping_if_idle(dbapi_connection: DBAPIConnection, record: ConnectionPoolEntry, _proxy: object) -> None:
+    since = record.info.get("idle_since")
+    if since is None or time.monotonic() - since < _PING_AFTER_IDLE_SECONDS:
+        return
+    try:
+        alive = engine.dialect.do_ping(dbapi_connection)
+    except Exception:
+        alive = False
+    if not alive:
+        raise DisconnectionError  # the pool replaces it and tries again
+
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,

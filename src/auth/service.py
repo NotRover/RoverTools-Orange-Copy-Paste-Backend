@@ -213,6 +213,9 @@ async def set_wrapped_umk(
         if profile.pw_wrapped_umk is not None:
             profile.pw_wrapped_umk_prev = profile.pw_wrapped_umk
         profile.umk_proof_hash = presented
+        from src.keys.service import forget_account  # `src.keys` imports this module
+
+        await forget_account(db, profile.id)
         logger.info("account reset from a recovery session for profile %s", profile.id)
     else:
         enforce_umk_proof(profile, proof_header)

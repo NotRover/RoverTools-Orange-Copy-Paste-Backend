@@ -56,9 +56,29 @@ that crosses the wire, and update it in the same commit. A wire change is a two-
 
 - `src/main.py` - app composition and router mounting. `src/version.py` - API/service
   versions and route prefixes; never hardcode `/api/v1`.
-- One package per domain: `auth/`, `sync/`, `settings/`, `spaces/`, `blobs/`, `admin/`,
-  `announcements/`, `web/`. Routers stay thin, with HTTP concerns in the route and logic in
-  the domain service.
+- `changelog/` - one file per server release. A change to the wire adds a line to the file
+  of the current `SERVICE_VERSION`, in the same commit.
+- One package per domain, named for what it does and never for a version: `auth/`, `keys/`,
+  `accounts/`, `sync/`, `tracing/`, `user_settings/`, `spaces/`, `blobs/`, `admin/`,
+  `announcements/`, `web/`. Each has `router_v1.py`, `schemas_v1.py`, `service.py` and
+  `models.py` as needed. A new domain follows the same layout. Code several packages share sits at
+  the top of `src/`. Routers stay thin, with HTTP concerns in the route and logic in the
+  domain service.
+- **Files that define the API carry its version:** `router_v1.py` holds routes and
+  `schemas_v1.py` what they take and return. `src/api/v1.py` lists every v1 router; a new
+  router is added there. Services, models and helpers are shared by every version, so they
+  carry none. Neither do routes that are never versioned: the probes and discovery in
+  `admin/router.py`, `web/` and `realtime.py`.
+- **A change that would break an existing app never edits a `_v1` file.** Add a `_v2` file
+  beside it, and a `src/api/v2.py` that mounts it with every `_v1` router that did not
+  change. A new route or an optional field is not a break and goes in v1.
+- **Every new version says what it changes from the one before**, in three places: the first
+  lines of each `_vN` file and of `src/api/vN.py`, the version table in `docs/architecture.md`
+  section 5.0, and the release's changelog file. A new encryption format does the same in
+  section 7.6.
+- Schemas go in the package's `schemas_v1.py`, never inside a router or a service.
+- Three kinds of settings: `config.py` is the environment, `operating_settings.py` is what an
+  operator changes while the server runs, `user_settings/` is a user's own encrypted blob.
 - `src/realtime.py` - the WebSocket endpoint, the in-process hub, Redis pub/sub fan-out and
   presence.
 - `migrations/versions/` - Alembic revisions. `tests/` - pytest, one module per domain.

@@ -47,9 +47,17 @@ class Profile(Base):
     # The password envelope an account reset replaced (reset needs a Supabase
     # recovery-link session). Kept so a reset is not the silent loss of the old key.
     pw_wrapped_umk_prev: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Unused since plans (`src/accounts`); kept so the previous version can still run.
     blob_bytes_quota: Mapped[int] = mapped_column(BigInteger, nullable=False, default=52_428_800)  # 50 MB
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    plan_key: Mapped[str] = mapped_column(String(32), nullable=False, default="free", server_default="free")
+    # When the paid period ends. NULL never ends.
+    plan_until: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    suspended_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    suspended_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # An admin asked for this account to go; it is closed now and erased at this time.
+    delete_after: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     devices: Mapped[list["Device"]] = relationship("Device", back_populates="profile", cascade="all, delete-orphan")
 

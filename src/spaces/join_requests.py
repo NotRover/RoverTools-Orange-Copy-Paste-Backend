@@ -24,44 +24,19 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
-from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth.models import Profile
+from src.keys import service as keys
+from src.spaces import member_lists
 from src.spaces import service as spaces_service
 from src.spaces.models import Space, SpaceJoinRequest, SpaceMembership
+from src.spaces.schemas_v1 import AdmitIn, JoinRequestOut, MyJoinRequestOut
 
 
 def _now_ms() -> int:
     return int(datetime.now(UTC).timestamp() * 1000)
-
-
-# ── Schemas ─────────────────────────────────────────────────────────────
-
-
-class JoinRequestOut(BaseModel):
-    id: uuid.UUID
-    space_id: uuid.UUID
-    space_name: str
-    user_id: uuid.UUID
-    display_name: str = ""
-    avatar_url: str | None = None
-    status: str
-    created_at: int
-    # The requester's X25519 identity public key, so the approver's client can
-    # wrap the Space Key for them in the same action as the approval. None means
-    # they have not registered keys yet - approving is still allowed, and they
-    # pick a key up on the next distribution like any other keyless member.
-    identity_pubkey: str | None = None
-
-
-class ApproveJoinRequest(BaseModel):
-    # JSON array of X25519-wrapped Space Keys, newest first, wrapped for the
-    # requester's identity key. Opaque to the server. Optional because an
-    # approver whose own ring has not arrived yet should still be able to let
-    # somebody in - the requester then waits for a key the way any member does.
-    wrapped_space_keys: str | None = Field(default=None, max_length=8192)
 
 
 # ── Policy ──────────────────────────────────────────────────────────────
@@ -175,21 +150,6 @@ async def list_requests(
     return [await _to_out(db, r, s) for r in rows.all()]
 
 
-class MyJoinRequestOut(BaseModel):
-    """One of the caller's own outstanding knocks.
-
-    A pending request is not a membership, so the space is absent from
-    `GET /spaces` entirely - without this the requester would have nothing on
-    screen at all, which is the state the old instant-join left them in. Carries
-    the name and nothing else: they are not in the space, so there is nothing
-    else of it they are entitled to.
-    """
-
-    space_id: uuid.UUID
-    space_name: str
-    created_at: int
-
-
 async def list_my_requests(db: AsyncSession, requesting_user_id: str) -> list[MyJoinRequestOut]:
     uid = uuid.UUID(requesting_user_id)
     rows = (
@@ -229,6 +189,7 @@ async def approve(
     request_id: uuid.UUID,
     requesting_user_id: str,
     wrapped_space_keys: str | None,
+    admission: AdmitIn | None = None,
 ) -> tuple[Space, SpaceJoinRequest]:
     """Let the requester in, handing over the Space Key in the same breath.
 
@@ -240,10 +201,14 @@ async def approve(
     s = await _require_approver(db, space_id, uid)
     r = await _pending_row(db, space_id, request_id)
 
+    if admission is not None:
+        keys.require_enabled()
+        await member_lists.check_admission(db, s, uid, r.user_id, admission)
     await spaces_service.add_membership(
         db,
         s,
         r.user_id,
+        admission=(admission.approval, admission.ring_wrap) if admission else None,
         wrapped_space_keys=wrapped_space_keys,
         wrapped_by=uid if wrapped_space_keys else None,
     )

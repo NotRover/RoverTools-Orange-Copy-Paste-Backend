@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import BigInteger, Boolean, ForeignKey, String, Text
+from sqlalchemy import BigInteger, Boolean, ForeignKey, Integer, SmallInteger, String, Text
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy import Index
 from sqlalchemy.orm import Mapped, mapped_column
@@ -52,6 +52,10 @@ class Space(Base):
     icon: Mapped[str | None] = mapped_column(Text, nullable=True)
     color: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # The current signed member list and Space Key. 0 until the owner's app has moved
+    # the space to v3 (`member_lists.py`).
+    list_revision: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    key_number: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class SpaceInvite(Base):
@@ -86,6 +90,10 @@ class SpaceInvite(Base):
     # what lets a new member read the space immediately with nobody else online.
     # Opaque to the server, like every other wrap.
     wrapped_space_keys: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The v3 pair: the inviter's signed approval, and the key wrap. Moved on accept too.
+    approval: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ring_wrap: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ring_key_number: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class SpaceMembership(Base):
@@ -107,6 +115,26 @@ class SpaceMembership(Base):
     # `share_history` at join time. NULL = no floor (full history).
     history_from_ts: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     joined_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # v3: this member's signed key wrap and which key it reaches. Lower than the
+    # space's `key_number` means they are waiting for one.
+    ring_wrap: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ring_key_number: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # What let them in, until the owner's next list names them.
+    approval: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class SpaceMemberList(Base):
+    """Every signed member list a space has had. A device that was away checks each one
+    against the one before, so none may be dropped while the space exists."""
+
+    __tablename__ = "space_member_lists"
+
+    space_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("spaces.id", ondelete="CASCADE"), primary_key=True
+    )
+    revision: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    key_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 class SpaceJoinRequest(Base):
@@ -186,6 +214,8 @@ class SpaceComment(Base):
     # time. A member who joined after a rekey still holds the older key in their
     # keyring, so every comment stays readable across rotations.
     wrapped_key: Mapped[str] = mapped_column(Text, nullable=False)
+    # 3 when `encrypted_body` is a whole signed v3 comment. `wrapped_key` is then empty.
+    format: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=2, server_default="2")
 
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
@@ -235,6 +265,8 @@ class SpaceEntryRemoval(Base):
     # Same clock and same meaning as `sync_entries.server_ts`, because a device
     # pulls both streams against one cursor.
     server_ts: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # v3: signed by the author or the space's owner, so a device need not take our word.
+    removal: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 # One removal fact per entry per space, so a re-share/re-remove cycle updates in

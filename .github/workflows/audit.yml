@@ -1,0 +1,29 @@
+name: Dependency advisories
+
+# Fails when a dependency in uv.lock has a known vulnerability. Weekly as well as on
+# a lockfile change, because an advisory is usually published after the merge.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - uv.lock
+      - .github/workflows/audit.yml
+  pull_request:
+    paths: *paths
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - run: uv export --frozen --no-dev --no-emit-project -q -o requirements.txt
+      # --disable-pip with hashes: checks the locked versions without installing
+      # anything or resolving again.
+      - run: uvx pip-audit==2.10.0 -r requirements.txt --require-hashes --disable-pip

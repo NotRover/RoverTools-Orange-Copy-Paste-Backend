@@ -46,6 +46,22 @@ class PushEntry(BaseModel):
     space_ids: list[uuid.UUID] = Field(default_factory=list, max_length=_MAX_SPACES_PER_ENTRY)
     # CEK envelope map: {"personal": wrapped, "<space_id>": wrapped, ...}. Opaque.
     wrapped_keys: str = Field(default="{}", max_length=_MAX_WRAPPED_KEYS_BYTES)
+    # Follows this action to every device it reaches. The app makes one per action;
+    # without one (an older app) the server does.
+    trace_id: uuid.UUID | None = None
+    # The `server_ts` of the version this edit started from. With it, a newer version
+    # from another device answers `newer_version` instead of being overwritten or
+    # winning on the clocks. Without it, the older last-write-wins rule applies.
+    base_ts: int | None = Field(default=None, ge=0, le=_INT64_MAX)
+    # Capture to send, as the sending app timed it.
+    ms: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    # A v3 item: the author's signed record, a signed share for each space, and a signed
+    # removal for each space the item leaves. The record names the version it follows, so
+    # `base_ts` only counts over a stored format 2 row, which has no version.
+    format: Literal[2, 3] = 2
+    record: str | None = Field(default=None, max_length=400)
+    shares: dict[str, str] = Field(default_factory=dict, max_length=_MAX_SPACES_PER_ENTRY)
+    removals: dict[str, str] = Field(default_factory=dict, max_length=_MAX_SPACES_PER_ENTRY)
 
     @field_validator("created_at", "updated_at", "deleted_at")
     @classmethod
@@ -70,14 +86,6 @@ class AcceptedEntry(BaseModel):
     server_ts: int
 
 
-class ConflictEntry(BaseModel):
-    client_id: str
-    reason: str
-
-
-class PushResponse(BaseModel):
-    accepted: list[AcceptedEntry]
-    conflicts: list[ConflictEntry]
 
 
 # ── Pull ──────────────────────────────────────────────────────────────────────
@@ -102,7 +110,27 @@ class SyncEntryOut(BaseModel):
     blob_key: str | None
     blob_size: int | None
 
+    # Null on rows last changed before tracing existed.
+    trace_id: uuid.UUID | None = None
+    format: int = 2
+    version: int = 0
+    record: str | None = None
+    # Only the shares for spaces the reader is in.
+    shares: dict[str, str] = Field(default_factory=dict)
+
     model_config = {"from_attributes": True}
+
+
+class ConflictEntry(BaseModel):
+    client_id: str
+    reason: str
+    # Only with `newer_version`: what is stored now, so the app can merge at once.
+    current: SyncEntryOut | None = None
+
+
+class PushResponse(BaseModel):
+    accepted: list[AcceptedEntry]
+    conflicts: list[ConflictEntry]
 
 
 class RemovalOut(BaseModel):
@@ -121,6 +149,7 @@ class RemovalOut(BaseModel):
     author_id: uuid.UUID
     removed_by: uuid.UUID
     server_ts: int
+    removal: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -134,6 +163,10 @@ class PullResponse(BaseModel):
     # final state while the reverse order drops a live entry.
     removals: list[RemovalOut] = Field(default_factory=list)
     next_cursor: int | None
+    # True when the caller's cursor is older than the oldest removal kept. Items may
+    # have left its spaces, or been deleted, without a record. So the app must pull
+    # from zero and drop any item it had synced that does not come back.
+    removals_incomplete: bool = False
 
 
 # ── Cursor ────────────────────────────────────────────────────────────────────

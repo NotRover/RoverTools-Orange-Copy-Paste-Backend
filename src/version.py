@@ -8,7 +8,9 @@
 
 - ``SERVICE_VERSION`` — the deployable build version (semver).  Surfaced as the
   OpenAPI ``version`` and is free to change on every release; it does NOT imply a
-  contract break.
+  contract break.  Raise it with a file in ``changelog/``.
+
+The routes of each API version are listed in ``src/api/``.
 
 Versioning policy
 -----------------
@@ -20,7 +22,7 @@ hardcode their paths and must not have to track a version on every bump:
 """
 
 API_VERSION = "v1"
-SERVICE_VERSION = "2.1.0"
+SERVICE_VERSION = "2.2.0"
 
 API_PREFIX = f"/api/{API_VERSION}"
 INTERNAL_VERSIONED_PREFIX = f"/internal/{API_VERSION}"

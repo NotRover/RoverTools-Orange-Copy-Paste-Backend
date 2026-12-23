@@ -6,8 +6,8 @@ from src.database import get_db
 from src.dependencies import get_current_user_id, get_redis
 from src.limiter import limiter
 from src import realtime as rt
-from src.settings import service
-from src.settings.schemas import SettingsOut, SettingsPutRequest, SettingsPutResponse
+from src.user_settings import service
+from src.user_settings.schemas_v1 import SettingsOut, SettingsPutRequest, SettingsPutResponse
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 

@@ -409,43 +409,50 @@ async def test_a_keyring_has_a_size_cap(client: AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_removing_a_member_clears_remaining_keyrings(client: AsyncClient):
-    """A departure invalidates the Space Key: everyone left must show
-    `has_space_key=false` so the owner's reconcile mints and redistributes a
-    fresh key the removed member never sees."""
+async def test_a_departure_leaves_the_others_their_key_until_the_owner_replaces_it(client: AsyncClient):
     owner = await make_user(client, "rm-owner@example.com")
     stays = await make_user(client, "rm-stays@example.com")
+    late = await make_user(client, "rm-late@example.com")
     leaves = await make_user(client, "rm-leaves@example.com")
     created = await create_space(client, owner)
     sid = created["space_id"]
-
-    for u in (stays, leaves):
+    for u in (stays, late, leaves):
         await join(client, u, created, owner)
 
-    await distribute(
-        client,
-        owner,
-        sid,
-        {
-            owner["_user_id"]: '["k1-owner"]',
-            stays["_user_id"]: '["k1-stays"]',
-            leaves["_user_id"]: '["k1-leaves"]',
-        },
-    )
+    async def send(who: dict, fingerprint: str, **rings: dict) -> None:
+        keyrings = [{"user_id": u["_user_id"], "wrapped_space_keys": r} for u, r in rings.values()]
+        r = await client.post(
+            f"/api/v1/spaces/{sid}/keys", headers=clean(who),
+            json={"wrapped_keyrings": keyrings, "key_fingerprint": fingerprint},
+        )
+        assert r.status_code == 204
 
-    resp = await client.delete(
-        f"/api/v1/spaces/{sid}/members/{leaves['_user_id']}", headers=clean(owner)
-    )
-    assert resp.status_code == 204
+    async def ring(who: dict) -> str | None:
+        return (await client.get(f"/api/v1/spaces/{sid}", headers=clean(who))).json()["my_wrapped_space_keys"]
 
+    await send(owner, "one", a=(owner, "[k1-owner]"), b=(stays, "[k1-stays]"), c=(leaves, "[k1-leaves]"))
+    r = await client.delete(f"/api/v1/spaces/{sid}/members/{leaves['_user_id']}", headers=clean(leaves))
+    assert r.status_code == 204
+
+    # The owner is away. A member who restarts still gets the key, and can pass it on.
+    assert await ring(stays) == "[k1-stays]"
+    await send(stays, "one", a=(late, "[k1-late]"))
+    assert await ring(late) == "[k1-late]"
+
+    # A request the owner's app made before it heard of the departure settles nothing.
+    await send(owner, "one", a=(late, "[k1-late]"))
     space = (await client.get(f"/api/v1/spaces/{sid}", headers=clean(owner))).json()
-    member_ids = {m["user_id"] for m in space["members"]}
-    assert leaves["_user_id"] not in member_ids
-    # Every remaining non-owner keyring was cleared — the rekey trigger. The
-    # owner's is kept: it is their only copy of the ring across a restart.
-    assert all(m["has_space_key"] is False for m in space["members"] if m["role"] != "owner")
-    assert space["my_wrapped_space_keys"] == '["k1-owner"]'
     assert space["rekey_requested_at"] is not None
+
+    # The new key. Whoever it was not wrapped for is waiting again, not left with the old one.
+    await send(owner, "two", a=(owner, "[k2-owner]"), b=(stays, "[k2-stays]"))
+    space = (await client.get(f"/api/v1/spaces/{sid}", headers=clean(owner))).json()
+    assert space["rekey_requested_at"] is None
+    assert (await ring(stays), await ring(late)) == ("[k2-stays]", None)
+    await send(stays, "one", a=(late, "[k1-again]"))
+    assert await ring(late) is None, "the old key is no longer passed on"
+    await send(stays, "two", a=(late, "[k2-late]"))
+    assert await ring(late) == "[k2-late]"
 
 
 @pytest.mark.asyncio
