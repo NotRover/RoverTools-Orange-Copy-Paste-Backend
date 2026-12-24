@@ -1032,6 +1032,8 @@ from `.env.example`:
 - **`PUBLIC_BASE_URL=https://api.example.com`** - the base of every user-facing link
   (invites, password-reset redirect), and the address the alarms check. `APP_CORS_ORIGINS` already lists the Tauri client
   origins and does not change.
+- `RESET_PAGE_URL` - the website's password-reset page. Optional; the default is the
+  project's own site.
 
 `FORWARDED_ALLOW_IPS` is **not** in `.env`. `docker-compose.prod.yml` sets it to Caddy's
 fixed address on the `edge` network, the only peer whose `X-Forwarded-For` the API
@@ -1078,6 +1080,9 @@ Check, in order:
   device was refused. The message shapes are in [architecture.md](architecture.md).
 - **`/internal/*` is closed to the internet**: `curl -i https://api.example.com/internal/v1/stats`
   returns 404 from Caddy.
+- **The dashboard asks Cloudflare first.** `curl -sI https://admin.example.com/` answers 302 to
+  `<team>.cloudflareaccess.com`. In a browser, after the emailed code, the dashboard opens with
+  no second login (section 12).
 - If `ADMIN_API_KEY` is set, `/internal/metrics` answers 200 **from inside the box** (503
   means the key is unset):
   `docker compose -f docker-compose.prod.yml exec api python -c "import os,urllib.request as u; print(u.urlopen(u.Request('http://127.0.0.1:8000/internal/metrics', headers={'X-Admin-Key': os.environ['ADMIN_API_KEY']})).status)"`
