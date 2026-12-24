@@ -1,8 +1,8 @@
 # Orange Copy Paste: sync server
 
-The sync server for the [Orange Copy Paste desktop app](https://github.com/NotRover/RoverTools-Orange-Copy-Paste-App): a FastAPI service that stores users' encrypted clipboard entries and notes, sends changes to their other devices as they happen, and handles sharing between people in spaces.
+The sync server for the [Orange Copy Paste desktop app](https://github.com/NotRover/RoverTools-Orange-Copy-Paste-App): a FastAPI service that stores users' encrypted clipboard entries and notes, sends changes to their other devices as they happen, and handles sharing between people in groups.
 
-![A shared space in the app](https://raw.githubusercontent.com/NotRover/RoverTools-Orange-Copy-Paste-App/main/docs/images/spaces.png)
+![A shared group in the app](https://raw.githubusercontent.com/NotRover/RoverTools-Orange-Copy-Paste-App/main/docs/images/spaces.png)
 
 It is a **stateless relay and store**. The app encrypts everything before sending it, so this server holds encrypted items, public keys and locked keys, and never a key that could open them. It does not sign anyone in either: Supabase Auth issues the tokens, and this server only checks them.
 
@@ -89,7 +89,7 @@ All settings come from environment variables or `.env`. Defaults are in `src/con
 | `SUPABASE_SERVICE_ROLE_KEY` | Server only. Lets admin tools ban or delete accounts. Never give it to an app. |
 | `S3_ENDPOINT_URL`, `S3_BUCKET`, `AWS_*` | File storage. |
 | `APP_CORS_ORIGINS` | Allowed origins, comma separated. |
-| `EMAIL_PROVIDER`, `BREVO_API_KEY` or `SMTP_*`, `EMAIL_FROM` | Email for space invites only. Supabase sends sign-up and password emails. |
+| `EMAIL_PROVIDER`, `BREVO_API_KEY` or `SMTP_*`, `EMAIL_FROM` | Email for group invites only. Supabase sends sign-up and password emails. |
 | `ADMIN_API_KEY` | Opens the metrics and admin endpoints to machines. Once a named admin exists, it can only read. |
 | `ADMIN_EMAILS` | Google account emails that may sign in as admins, comma separated. Empty lets nobody in. |
 | `DOCKER_API_URL` | A read-only Docker socket proxy, for the dashboard's container list. Empty turns the list off. |
@@ -106,7 +106,7 @@ Product routes are versioned and get their prefixes from `src/version.py`; healt
 - **settings:** one encrypted settings blob per user.
 - **blobs:** file upload and download links, confirmation, and quota.
 - **accounts:** the plan and limits of the signed-in account.
-- **spaces** and **invites:** spaces, membership, join requests, invites, and handing out space keys.
+- **groups** and **invites:** groups, membership, join requests, invites, and handing out group keys.
 - **realtime:** the WebSocket that carries live changes and presence.
 - **ops and admin:** health and metrics probes, and a management API for named admins, with roles and an audit log. The admin dashboard is at `/internal/dashboard/`.
 
@@ -119,7 +119,7 @@ Changing one side means changing the other, and updating `docs/architecture.md` 
 - Routes that act for a device need both the sign-in token and the device's ID. Checking them lives once, in `src/dependencies.py`; routes depend on it instead of reading tokens themselves.
 - Deletes are markers on the item, never a delete route.
 - The server cannot read content, and holds no key that could open it.
-- Space keys are made by the app and locked for each member. Changing members triggers a new key from the app, never key handling on the server.
+- Group keys are made by the app and locked for each member. Changing members triggers a new key from the app, never key handling on the server.
 
 ## Project structure
 
@@ -148,7 +148,7 @@ src/
 |- accounts/            plans and account limits
 |- keys/                each account's public identity, pins and sealed settings
 |- user_settings/       the encrypted settings blob
-|- spaces/              spaces, invites, join requests, member lists, key handover
+|- spaces/              groups, invites, join requests, member lists, key handover
 |- blobs/               file links and quota
 |- announcements/       messages from the server to users
 |- admin/               probes, named admins, audit log, user management

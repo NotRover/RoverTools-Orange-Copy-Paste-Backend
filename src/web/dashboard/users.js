@@ -101,7 +101,7 @@ export async function user({ can, reload }, id) {
           title: `Delete ${called(u)}`, confirm: "Delete account", danger: true,
           about: [
             "The account closes now. It is erased for good after the waiting period, and you can cancel until then.",
-            `This erases ${number(gone.items)} items and closes ${number(gone.spaces_closed)} spaces they own, which ${number(gone.members_affected)} other people use.`,
+            `This erases ${number(gone.items)} items and closes ${number(gone.spaces_closed)} groups they own, which ${number(gone.members_affected)} other people use.`,
           ],
           fields: [{ name: "typed", label: `Type ${called(u)} to confirm`, autocomplete: "off" }],
           save: ({ typed, reason }) => {

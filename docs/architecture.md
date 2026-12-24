@@ -10,6 +10,9 @@ description is here, and a client doc that disagrees is wrong.
 who-may-do-what (root `docs/permissions.md`), cross-component invariants (root
 `docs/architecture.md`). Link to those rather than restating them - one fact, one home.
 
+**Names:** what this file calls a **group** is `space` in every route, table, event and
+field. See the root `docs/architecture.md`, "Names in the app and in code".
+
 ---
 
 ## 1. System Overview
@@ -28,7 +31,7 @@ flowchart TB
 
     subgraph selfhost["You operate"]
         direction LR
-        api["FastAPI, stateless (N replicas)<br/>auth, sync, settings, blobs,<br/>spaces + invites, realtime, admin"]:::svc
+        api["FastAPI, stateless (N replicas)<br/>auth, sync, settings, blobs,<br/>groups + invites, realtime, admin"]:::svc
         redis[("Redis<br/>pub/sub + presence")]:::store
     end
 
@@ -52,7 +55,7 @@ flowchart TB
 
 - **Supabase** owns the database and the identity layer. It is the only intentional
   vendor lock-in.
-- **FastAPI** owns the app-specific logic: the sync engine, spaces + E2E key
+- **FastAPI** owns the app-specific logic: the sync engine, groups + E2E key
   distribution, blob upload brokering, presence, and its own WebSocket.
 - **Redis** does exactly two things: realtime pub/sub fan-out and device presence.
 - **R2** (or any S3-compatible store) holds encrypted binary blobs. Vendor-neutral.
@@ -110,7 +113,7 @@ src/
 │   ├── service.py
 │   ├── models.py
 │   └── schemas_v1.py
-├── spaces/                     # Spaces, invites, and space-key distribution
+├── spaces/                     # Groups, invites, and group-key distribution
 │   ├── router_v1.py
 │   ├── service.py
 │   ├── invites.py              # What an invite is and how it ends
@@ -194,7 +197,7 @@ owns only what the app itself must store:
   **Why:** the identity key is derived from the UMK, so every device of an account
   derives the same one, and an honest client sends the same value forever. A different
   value means the caller holds a bearer token rather than the UMK. Accepting it would
-  redirect every future Space Key wrap to a key the caller owns. A device key only ever
+  redirect every future Group Key wrap to a key the caller owns. A device key only ever
   opens that device's own copy of the UMK.
 
 The backend never issues tokens; it only **verifies** the Supabase JWT on protected routes
@@ -206,7 +209,7 @@ Owns `sync_entries` (clipboard + notes) and per-device `sync_cursors`.
 
 - Delta push (batches of new/mutated entries) with conflict checks + tombstones.
 - Delta pull since a cursor, covering the caller's own entries **plus** anything
-  shared into a space they belong to (subject to that membership's history floor).
+  shared into a group they belong to (subject to that membership's history floor).
 - Publishes `sync:entry` to Redis after a write - once to the author's `user:` channel
   and once to each `space:` channel named in the entry's `space_ids`. There is no
   `sync:delete`: a tombstone is a normal `sync:entry` with `deleted_at` set.
@@ -254,7 +257,7 @@ sums `blobs` rows `WHERE user_id = <caller> AND confirmed`. Only `request-upload
 creates a row, and only for the uploader. Receiving a shared image creates no row.
 `download-url` hands the reader a presigned GET on the *owner's* key
 (`{owner_id}/{hex}`), after `_shares_space_with_blob` confirms that a live entry
-**written by the blob's owner** carries it into a space the reader belongs to. A row
+**written by the blob's owner** carries it into a group the reader belongs to. A row
 another account wrote naming the key does not count, and push refuses to write one
 (`invalid_blob`, section 5.2). Everyone else gets 404 rather than 403, so the key's
 existence is not confirmed. One bucket, namespaced by owner.
@@ -264,21 +267,21 @@ member.** `release_blob` marks the blob unconfirmed, so quota stops counting it
 immediately. The hourly orphan sweep then deletes the object, and any member who had
 not already fetched it gets a 404.
 
-### 2.5 Spaces (`src/spaces/`)
+### 2.5 Groups (`src/spaces/`)
 
-A **space** is the single sharing primitive: a named, persistent, realtime room whose
-entries are encrypted under a Space Key the server never sees. There is no space *type*,
-no member cap, and no server-side scope. See [section 15](#15-spaces-design).
+A **group** is the single sharing primitive: a named, persistent, realtime room whose
+entries are encrypted under a Group Key the server never sees. There is no group *type*,
+no member cap, and no server-side scope. See [section 15](#15-groups-design).
 
-- **Spaces** (`router_v1.py` / `service.py` / `models.py` / `schemas_v1.py`) - create, list,
-  get, join by invite code, remove member / leave, delete, and per-member Space Key
+- **Groups** (`router_v1.py` / `service.py` / `models.py` / `schemas_v1.py`) - create, list,
+  get, join by invite code, remove member / leave, delete, and per-member Group Key
   distribution.
-- **Addressed invites** (`invites.py`, `invites_router_v1.py`) - one persistent row per (space, invitee email)
+- **Addressed invites** (`invites.py`, `invites_router_v1.py`) - one persistent row per (group, invitee email)
   with accept / decline / revoke and live `invite:*` events, alongside the bearer
   invite code. Mounted separately under `/api/v1/invites`. An invite can carry the
-  Space Key wrapped for the invitee, which the accept moves onto the new membership.
+  Group Key wrapped for the invitee, which the accept moves onto the new membership.
 
-What flows *into* a space (send filters) and what a receiving client does with an
+What flows *into* a group (send filters) and what a receiving client does with an
 incoming entry (auto-copy) are client-side choices stored in the encrypted settings
 blob. The server only routes ciphertext.
 
@@ -309,11 +312,11 @@ and the routes: [section 5.7](#57-internal-routes).
 
 This service serves two sets of HTML: `/join` for users, and the admin dashboard.
 
-`/join` exists because a space invite has to survive being
+`/join` exists because a group invite has to survive being
 pasted into an email or a chat window, where an `orange://` URL is stripped or
 silently ignored.
 
-- `GET /join/{code}` - a space invite. Shows the code, hands it to the app as
+- `GET /join/{code}` - a group invite. Shows the code, hands it to the app as
   `orange://join?code=<code>`, and links the latest release when the app is not
   installed.
 - `GET /reset` - a 302 to `settings.reset_page_url`, query forwarded whole. The
@@ -362,10 +365,10 @@ env change.
 | Cache / realtime   | Redis 7                               | Pub/sub fan-out + device presence (nothing else)                 |
 | Blob storage       | Cloudflare **R2** (S3-compatible)     | Direct presigned PUT/GET; zero egress; MinIO for local dev       |
 | Background jobs    | in-process asyncio + PG advisory lock | Presence sweep + blob and removal-record cleanup; no Celery/broker |
-| Email              | Brevo REST (default) or stdlib SMTP   | Space invites only; via `BackgroundTasks`                        |
+| Email              | Brevo REST (default) or stdlib SMTP   | Group invites only; via `BackgroundTasks`                        |
 | KDF (E2E)          | Argon2id + HKDF-SHA256 (client-side)  | Memory-hard stretch, then split: one half is the Supabase credential, the other wraps the random UMK |
 | Content encryption | AES-256-GCM (client-side)             | AEAD; per-entry content key, server stores ciphertext only       |
-| Key exchange       | X25519 (client-side)                  | Multi-device UMK wrapping + Space Key wrapping                   |
+| Key exchange       | X25519 (client-side)                  | Multi-device UMK wrapping + Group Key wrapping                   |
 
 **Core Python dependencies** (`pyproject.toml`):
 
@@ -451,7 +454,7 @@ CREATE TABLE sync_entries (
     entry_type         TEXT NOT NULL,      -- 'clipboard' | 'note'
     kind               TEXT,               -- 'text'|'image'|'html'|'file'
     encrypted_content  TEXT NOT NULL,      -- base64 AES-256-GCM ciphertext (key = the entry's CEK)
-    encrypted_metadata TEXT,               -- base64 AES-256-GCM: label/title, pinned, local group names
+    encrypted_metadata TEXT,               -- base64 AES-256-GCM: label/title, pinned, local label names
     created_at         BIGINT NOT NULL,    -- client-originated
     updated_at         BIGINT NOT NULL,    -- client-originated (notes order by this)
     server_ts          BIGINT NOT NULL,    -- server-assigned; the sync cursor
@@ -521,20 +524,20 @@ CREATE TABLE spaces (
     members_can_approve BOOLEAN NOT NULL DEFAULT false, -- may members decide join requests?
     icon              TEXT,       -- owner's tile icon: a key from the client's set; NULL = automatic (0021)
     color             TEXT,       -- owner's tile colour: a key from the client's set; NULL = automatic (0021)
-    key_fingerprint    TEXT,     -- truncated hash of the newest Space Key (section 7.4)
+    key_fingerprint    TEXT,     -- truncated hash of the newest Group Key (section 7.4)
     rekey_requested_at BIGINT,   -- set when a departure demands a new key (section 7.4)
     created_at        BIGINT NOT NULL
 );
 CREATE INDEX idx_spaces_owner_id ON spaces(owner_id);
 ```
 
-There is no space *type* and no member cap. Per column:
+There is no group *type* and no member cap. Per column:
 
 - **`invite_code`** is drawn from `ABCDEFGHJKMNPQRSTUVWXYZ23456789` (no I/L/O/0/1), so it
   survives being read aloud or retyped. On join the API normalizes case and strips `-` and
-  spaces; it displays the code as `KX7Q-2M4X`. Anything longer than 8 characters is a
+  groups; it displays the code as `KX7Q-2M4X`. Anything longer than 8 characters is a
   legacy `token_urlsafe` code, matched case-sensitively.
-- **Redeeming a code does not join the space.** It raises a row in `space_join_requests`
+- **Redeeming a code does not join the group.** It raises a row in `space_join_requests`
   ([section 4.10](#410-space_join_requests)) that somebody already inside must approve, so
   a leaked or forwarded code buys a knock, not a membership. Addressed invites
   ([section 4.9](#49-space_invites)) are unaffected: naming someone by email *is* the
@@ -547,10 +550,10 @@ There is no space *type* and no member cap. Per column:
   recipient tell a genuine keyring from one a member made up. A hash of 32 random bytes
   reveals nothing about the key it names.
   **Why:** any member may hand a key over
-  ([section 7.4](#74-space-key-distribution-and-rekey)), and the server cannot open a
+  ([section 7.4](#74-group-key-distribution-and-rekey)), and the server cannot open a
   wrap to check it. The fingerprint gives the newcomer its own check against a wrong key.
 - **`rekey_requested_at`** is the rekey signal. The owner's wrap survives a departure
-  ([section 7.4](#74-space-key-distribution-and-rekey)).
+  ([section 7.4](#74-group-key-distribution-and-rekey)).
   **Why:** the signal used to be implicit. A departure cleared the wraps, and a client
   that saw an empty wrap while holding keys knew to mint. That took away the only copy a
   member had after a restart, so the flag now carries the request instead.
@@ -559,10 +562,10 @@ There is no space *type* and no member cap. Per column:
 
 ```sql
 CREATE TABLE space_memberships (
-    space_id           UUID NOT NULL,     -- CASCADE on space delete
+    space_id           UUID NOT NULL,     -- CASCADE on group delete
     user_id            UUID NOT NULL,
     role               TEXT NOT NULL DEFAULT 'member',  -- 'owner' | 'member'
-    wrapped_space_keys TEXT,      -- JSON array of X25519-wrapped Space Keys, newest first (section 7.4)
+    wrapped_space_keys TEXT,      -- JSON array of X25519-wrapped Group Keys, newest first (section 7.4)
     wrapped_by         UUID,      -- who wrapped it; NULL means the owner did
     history_from_ts    BIGINT,    -- pull floor; NULL = full history
     joined_at          BIGINT NOT NULL,
@@ -572,13 +575,13 @@ CREATE INDEX idx_sm_user ON space_memberships(user_id);
 ```
 
 `role` has exactly two values. There is no `share_scope` column: filtering what a
-device sends into a space is a client-side setting the server never learns.
+device sends into a group is a client-side setting the server never learns.
 
 `wrapped_space_keys` is a wrapped **keyring**, not a single key: a JSON array, newest
 key first, each element an X25519-wrapped copy for this member. `NULL` is meaningful. It
 is the signal that this member needs a (re)distribution
-([section 7.4](#74-space-key-distribution-and-rekey)).
-**Why an array:** a rekey must not make older entries unreadable. Previous Space Keys
+([section 7.4](#74-group-key-distribution-and-rekey)).
+**Why an array:** a rekey must not make older entries unreadable. Previous Group Keys
 exist nowhere else, so a member who restarts after a rekey recovers the whole ring. It
 can then still decrypt entries written under earlier keys.
 
@@ -613,7 +616,7 @@ CREATE TABLE blobs (
 ### 4.9 `space_invites`
 
 Addressed counterpart to the bearer `invite_code`: one row per
-(space, invitee email), so an invitation survives the invitee being offline and
+(group, invitee email), so an invitation survives the invitee being offline and
 the inviter can see its fate. `profiles.email` (added in migration 0009) is the
 lowercased mirror of the Supabase JWT email claim, captured at bootstrap, used to
 resolve invitees to user ids locally.
@@ -621,7 +624,7 @@ resolve invitees to user ids locally.
 ```mermaid
 erDiagram
     profiles ||--o{ space_invites : "inviter / invitee (resolved)"
-    spaces ||--o{ space_invites : "CASCADE on space delete"
+    spaces ||--o{ space_invites : "CASCADE on group delete"
     spaces ||--o{ space_memberships : ""
     profiles ||--o{ space_memberships : ""
     profiles {
@@ -694,9 +697,9 @@ unreadable for as long as it took somebody's app to notice.
 
 ### 4.11 `space_comments`
 
-One comment written by a member on one entry shared into a space. Scoped to the space,
-not the entry: the same clipboard item can sit in two spaces, and a remark meant for one
-team must not surface in the other. The entry is addressed the way every other space
+One comment written by a member on one entry shared into a group. Scoped to the group,
+not the entry: the same clipboard item can sit in two groups, and a remark meant for one
+team must not surface in the other. The entry is addressed the way every other group
 route addresses it: by `(client_id, entry_type)`, not by a foreign key. A `sync_entries`
 row is per-account, so there is no single row to point at.
 
@@ -708,7 +711,7 @@ CREATE TABLE space_comments (
     entry_type     VARCHAR(16) NOT NULL,      -- 'clipboard' | 'note'
     author_id      UUID NOT NULL,
     encrypted_body TEXT NOT NULL,             -- ciphertext; mentions live inside it, invisible here
-    wrapped_key    TEXT NOT NULL,             -- per-comment content key, wrapped under the Space Key
+    wrapped_key    TEXT NOT NULL,             -- per-comment content key, wrapped under the Group Key
     created_at     BIGINT NOT NULL
 );
 CREATE INDEX ix_space_comments_space_id  ON space_comments(space_id);
@@ -716,17 +719,17 @@ CREATE INDEX ix_space_comments_author_id ON space_comments(author_id);
 ```
 
 Encrypted the way entries are: the body is sealed under a random per-comment key, and
-that key is wrapped under the Space Key current at write time. The server stores both and
+that key is wrapped under the Group Key current at write time. The server stores both and
 can read neither. A member who joined after a rekey still holds the older key in their
 keyring, so every comment stays readable across rotations.
 
 ### 4.12 `space_entry_removals`
 
-One row per (space, entry), recording that shared content was withdrawn from a space. A
+One row per (group, entry), recording that shared content was withdrawn from a group. A
 device that was offline during the removal learns about it on catch-up, instead of
 keeping the copy forever. It is not a tombstone for the entry: the author keeps their own
 copy, and what was withdrawn is the *sharing*. The same transaction that writes this row
-drops the entry's wrapped key for this space. Re-sharing and re-removing the same entry
+drops the entry's wrapped key for this group. Re-sharing and re-removing the same entry
 updates the row in place and bumps `server_ts`, rather than accumulating history.
 
 ```sql
@@ -754,7 +757,7 @@ state.
 
 Server-authored messages to users; delivery and read semantics are section 16. This is
 the one table that holds plaintext, deliberately. Nothing in it derives from an entry, a
-note, or a space name, so there is nothing the server would have had to decrypt to write
+note, or a group name, so there is nothing the server would have had to decrypt to write
 it. A null `user_id` is a broadcast to every user; a uuid addresses one account.
 
 ```sql
@@ -783,7 +786,7 @@ id to act on. After `expires_at` the row stops being served (null means it never
 | Table | Holds | From |
 |---|---|---|
 | `sync_clock` | One row, the last `server_ts` given out ([section 6.1](#61-change-order-and-conflicts)) | 0023 |
-| `sync_actions` | One row per save, delete, unshare or takedown: ids, space ids, result, reason, size, timings | 0023 |
+| `sync_actions` | One row per save, delete, unshare or takedown: ids, group ids, result, reason, size, timings | 0023 |
 | `sync_deliveries` | What each receiving device did with an action: applied, skipped or rejected, and why | 0023 |
 | `operating_settings` | Settings changed from the admin API, by key ([section 5.12](#512-operating-settings)) | 0024 |
 | `plans` | Plan key, name and limits | 0024 |
@@ -791,7 +794,7 @@ id to act on. After `expires_at` the row stops being served (null means it never
 | `admin_users` | Named admins: Supabase user id, name, role | 0024 |
 | `admin_audit` | What each admin changed or looked at, with the values before and after | 0024 |
 | `account_keys` | Format 3 keys, pins, settings and marker of an account ([section 7.6](#76-encryption-format-3)) | 0025 |
-| `space_member_lists` | Every signed member list of a space | 0025 |
+| `space_member_lists` | Every signed member list of a group | 0025 |
 
 The action log holds ids, counts, times and codes only. The codes and field names are in
 [`src/tracing/catalogue.json`](../src/tracing/catalogue.json), and the app's copy is
@@ -873,7 +876,7 @@ Source of truth: `src/version.py` (`API_VERSION`, `SERVICE_VERSION`).
   private. `.env.example` also ships `DOCS_ENABLED=false`; set it to `true` on a dev
   machine to get the UI. Every route declares a Pydantic `response_model` and a
   docstring, surfaced as the OpenAPI summary and description. Tags group the surface
-  (auth, sync, settings, blobs, spaces, invites, announcements, realtime, ops, admin). FastAPI does not emit WebSockets into OpenAPI, so the `/ws`
+  (auth, sync, settings, blobs, groups, invites, announcements, realtime, ops, admin). FastAPI does not emit WebSockets into OpenAPI, so the `/ws`
   contract is documented in [section 5.8](#58-websocket-event-protocol).
 
 ### 5.1 Auth Routes
@@ -970,7 +973,7 @@ POST /api/v1/sync/push
        newer_format                   a format 2 write onto a format 3 row, by an account
                                       that has moved to format 3, or while
                                       accept_v2_writes is off
-       stale_space_key                a share made with a Space Key that was replaced
+       stale_space_key                a share made with a Group Key that was replaced
      At most `max_push_batch` entries per call (422 beyond it, before any work).
      space_ids  — fan-out targets; default [], at most 32. wrapped_keys — the CEK
      envelope as a JSON string, default "{}", at most 8 KB. Both are stored verbatim
@@ -982,13 +985,13 @@ POST /api/v1/sync/push
                    ahead of the server clock
        blob_key    at most 128 characters, the server's own key shape
      Whole-request refusals (422, nothing in the batch is written):
-       detail "not_a_member"  an entry adds a space the caller is not a current
+       detail "not_a_member"  an entry adds a group the caller is not a current
                               member of (or that does not exist), on insert or update
        detail "invalid_blob"  an entry names a blob_key that is not the caller's own
                               uploaded file. A file that is uploaded but not confirmed
                               is confirmed here, so confirm-upload is optional.
        detail "bad_object: ..."   a format 3 entry that does not match its signed record
-       detail "unsigned_removal"  a format 3 item leaves a space without a signed removal
+       detail "unsigned_removal"  a format 3 item leaves a group without a signed removal
      A batch is one transaction under a per-account advisory lock, so two concurrent
      pushes from one account cannot both pass the row limit.
 
@@ -1000,16 +1003,16 @@ GET  /api/v1/sync/pull?after_ts=<ts>&limit=200&entry_type=all|clipboard|note&max
      (90 days). Items may have been withdrawn or deleted without a trace since. Pull
      again from 0 and drop every item that was synced and does not come back.
      Each entry echoes space_ids + wrapped_keys. Rows come from the caller's own
-     user_id OR any space they belong to, per-membership history floor applied.
+     user_id OR any group they belong to, per-membership history floor applied.
      On a row another account wrote, both are trimmed to the caller's view:
-     space_ids to the spaces the caller is in, wrapped_keys to those spaces' wraps
+     space_ids to the groups the caller is in, wrapped_keys to those groups' wraps
      (never "personal"). The author's own rows come back whole.
      after_ts is 0 .. 2^63-1 (422 otherwise). A page never ends partway through one
      server_ts (section 6.2), so next_cursor stays a plain integer.
      removals: [{ space_id, client_id, entry_type, author_id, removed_by, server_ts }]
-     Entries that LEFT one of the caller's spaces since their cursor. Same fields
+     Entries that LEFT one of the caller's groups since their cursor. Same fields
      as the space:entry_removed event, and for the same reason: apply both through
-     one path. Necessary because a removal strips the space id from space_ids, and
+     one path. Necessary because a removal strips the group id from space_ids, and
      the entries query matches on exactly that array - so from that moment the row
      is absent rather than changed, and a device that was offline when it happened
      can learn it no other way. Apply removals BEFORE entries: an entry re-shared
@@ -1056,34 +1059,34 @@ Clients collapse the two into one item with the wrong attribution (client
 `orange-copy-paste-clipboard-app-rust/docs/bugfix-history.md` #8). The rule:
 
 - **What is refused.** Push refuses to write a row for a `client_id` another account
-  already holds in a space this push adds. An update can add
-  a space too, so the check runs on insert and on the update path, for the spaces the
+  already holds in a group this push adds. An update can add
+  a group too, so the check runs on insert and on the update path, for the groups the
   update adds.
 - **Why the server enforces it.** It is the rare rule the server *can* enforce without
   reading anything: it is about which account owns a key, not what the content says. It
   lives here, not only in the client, because old builds keep running and every one of
   them writes through this route.
-- **Why only on space overlap.** The overlap condition keeps it from refusing honest
+- **Why only on group overlap.** The overlap condition keeps it from refusing honest
   pushes. One person with two accounts and the same local history holds colliding
-  `client_id`s by construction. Only when both rows land in the same space is one
+  `client_id`s by construction. Only when both rows land in the same group is one
   claiming to be the other.
 - **"Remove from my devices" uses the gap.** A member deletes a *received* entry off their
-  own devices, without touching the space, by pushing a tombstone for the received
+  own devices, without touching the group, by pushing a tombstone for the received
   `client_id` with **empty `space_ids`**. That is a self-owned row under the deleter's
-  account that overlaps no space, so the push is accepted and fan-out
+  account that overlaps no group, so the push is accepted and fan-out
   reaches only `user:{deleter}`. The author's row is untouched and every other member
   keeps their copy. The deleter's other devices apply it through a self-hide path in the
-  client's merge: they recognise a self-authored, space-less tombstone for an entry they
+  client's merge: they recognise a self-authored, group-less tombstone for an entry they
   hold as received.
 - **Contrast the normal case.** A tombstone for an entry you *own* keeps its `space_ids`,
   so the delete reaches the members who received it.
 
-**Only members write into a space.** `space_ids` decides fan-out and who can pull the
+**Only members write into a group.** `space_ids` decides fan-out and who can pull the
 row. The server therefore refuses, as a whole with 422 `not_a_member`, a push that adds
-a space the caller is not a current member of. In format 2 only *added* spaces are
-checked: a space already on the row may stay there. That lets an author who has since left or been
+a group the caller is not a current member of. In format 2 only *added* groups are
+checked: a group already on the row may stay there. That lets an author who has since left or been
 removed still push the tombstone for what they shared. In format 3 only a deletion
-may name a space the author has left.
+may name a group the author has left.
 
 ### 5.3 Settings Routes
 
@@ -1147,21 +1150,21 @@ GET  /api/v1/blobs/quota                    Returns: { used_bytes, quota_bytes,
                                                        max_entry_bytes }
 ```
 
-### 5.5 Spaces Routes  (require `X-Device-Id`)
+### 5.5 Groups Routes  (require `X-Device-Id`)
 
 ```
 POST   /api/v1/spaces                    Body: { name, share_history?: true }
        Returns: 201 { space_id, invite_code }   -- caller becomes owner, full history
-GET    /api/v1/spaces                    Returns: [SpaceOut]   -- every space the caller is in
+GET    /api/v1/spaces                    Returns: [SpaceOut]   -- every group the caller is in
 GET    /api/v1/spaces/{space_id}         Returns: SpaceOut      -- 403 if not a member
 GET    /api/v1/spaces/my-join-requests   Returns: [{ space_id, space_name, created_at }]
        The caller's own outstanding knocks. A pending request is not a membership, so
-       these spaces are absent from GET /spaces and the wait would otherwise be a blank
+       these groups are absent from GET /spaces and the wait would otherwise be a blank
        screen. Declared *above* /{space_id}, which takes a UUID and would shadow it
        into a 422.
 POST   /api/v1/spaces/join               Body: { invite_code }
        → { status: "pending" | "declined", space_name }
-       Raises a join request; does not join (section 4.10). The space name is the only
+       Raises a join request; does not join (section 4.10). The group name is the only
        thing leaked, and the caller needs it to know what they asked for. 410 when the
        code has expired; already a member returns the name and changes nothing;
        knocking twice returns the same pending row rather than stacking one.
@@ -1181,19 +1184,19 @@ PATCH  /api/v1/spaces/{space_id}         Body: { share_history?, members_can_app
        shows its automatic pick. A change to either emits `space:updated`.
 DELETE /api/v1/spaces/{space_id}/members/{member_user_id}
        Owner removes a member, or a member removes themselves. 400 if the target is
-       the owner (delete the space instead). Leaving a space you are not in is a 204
+       the owner (delete the group instead). Leaving a group you are not in is a 204
        that changes nothing and publishes nothing. Clears the remaining *non-owner* wraps
        and stamps spaces.rekey_requested_at to ask for a new key (section 7.4).
 DELETE /api/v1/spaces/{space_id}         -- owner only; cascades memberships + invites
        Ownership is checked before space:deleted is published, so a refused delete
        (403, 404) announces nothing.
 DELETE /api/v1/spaces/{space_id}/entries/{client_id}?entry_type=clipboard   -> 204
-       Take a shared entry down from a space: the owner (any entry) or the member who
-       shared it (their own). Moderation, not deletion - the space id and its wrapped
+       Take a shared entry down from a group: the owner (any entry) or the member who
+       shared it (their own). Moderation, not deletion - the group id and its wrapped
        key copy are dropped from the entry, and the author keeps their personal copy.
-       Emits space:entry_removed to the space channel. client_id must be a UUID (422);
-       a caller who is not a current member, an unknown space and an entry not in the
-       space all get the same 404, so the route reveals nothing about a space the
+       Emits space:entry_removed to the group channel. client_id must be a UUID (422);
+       a caller who is not a current member, an unknown group and an entry not in the
+       group all get the same 404, so the route reveals nothing about a group the
        caller cannot see. A member removing someone else's entry gets 403.
 POST   /api/v1/spaces/{space_id}/invites Body: { email }   -- owner only; see section 5.6
 POST   /api/v1/spaces/{space_id}/keys    -- any member holding the keyring
@@ -1210,16 +1213,16 @@ POST   /api/v1/spaces/{space_id}/keys    -- any member holding the keyring
 POST   /api/v1/spaces/{space_id}/comments   Returns: 201 CommentOut   -- any member
        Body: { client_id, entry_type?: "clipboard", encrypted_body, wrapped_key }
        client_id must be a UUID (422), here and on the GET below.
-       Comment on an entry shared into the space. The body arrives encrypted and leaves
-       encrypted: stored as given, echoed to the space channel as given. Emits
+       Comment on an entry shared into the group. The body arrives encrypted and leaves
+       encrypted: stored as given, echoed to the group channel as given. Emits
        space:comment (action "created").
 GET    /api/v1/spaces/{space_id}/comments?client_id=...&entry_type=clipboard
        Returns: [CommentOut]   -- one entry's thread, oldest first.
 GET    /api/v1/spaces/{space_id}/comments/counts   Returns: [CommentCountOut]
-       Comment tallies for every commented-on entry in the space, so a feed draws all
+       Comment tallies for every commented-on entry in the group, so a feed draws all
        its chips in one request. Each row: { client_id, entry_type, count, latest_at }.
 DELETE /api/v1/spaces/{space_id}/comments/{comment_id}   -> 204
-       The comment's author, or the space owner as moderator. Emits space:comment
+       The comment's author, or the group owner as moderator. Emits space:comment
        (action "deleted").
 ```
 
@@ -1244,7 +1247,7 @@ DELETE /api/v1/spaces/{space_id}/comments/{comment_id}   -> 204
   "my_wrapped_space_keys": "[\"...\",\"...\"] | null",  // only ever the caller's own keyring
   "my_wrapped_by": "uuid | null",         // whose public key opens it; null = the owner
   "key_fingerprint": "base64 | null",     // what a received keyring is checked against
-  "rekey_requested_at": 1234567           // non-null = this space is waiting for a new key
+  "rekey_requested_at": 1234567           // non-null = this group is waiting for a new key
 }
 ```
 
@@ -1262,7 +1265,7 @@ anyone else.
 |-------|------|
 | `identity_pubkey` | What a distributor wraps for. |
 | `has_space_key` | Lets a distributor wrap only for members who need one. Without it, every reconcile would re-distribute to everybody, the server would echo that back as `space:rekey`, and clients would loop. |
-| `my_wrapped_space_keys` | The restart recovery path: Space Keys live in client memory only, and `space:rekey` is fire-and-forget. |
+| `my_wrapped_space_keys` | The restart recovery path: Group Keys live in client memory only, and `space:rekey` is fire-and-forget. |
 | `my_wrapped_by` | Whose public key opens `my_wrapped_space_keys`. |
 | `key_fingerprint` | What the recipient checks the unwrapped ring against. |
 | `rekey_requested_at` | The request for a new key. |
@@ -1280,12 +1283,12 @@ to anybody who could not act on it anyway.
   "client_id": "...", "entry_type": "clipboard|note",  // the entry the comment hangs on
   "author_id": "...",
   "encrypted_body": "...",   // ciphertext; the server never sees the text or the mentions
-  "wrapped_key": "...",      // the per-comment key wrapped under the Space Key; opaque here
+  "wrapped_key": "...",      // the per-comment key wrapped under the Group Key; opaque here
   "created_at": 1234567
 }
 ```
 
-There is no rotate-invite-code route: a space's code is minted once at creation.
+There is no rotate-invite-code route: a group's code is minted once at creation.
 **Why:** rotating it on approval was considered and dropped. The code is printed on
 links and sitting in mailboxes, so rotating it silently breaks every one of them.
 Approval already neutralises a leaked code, which is what rotation was for.
@@ -1316,7 +1319,7 @@ POST   /api/v1/spaces/{id}/invites   Body: { email }   -- owner only, requires X
 GET    /api/v1/invites               Returns: { sent: [...], received: [...] }
        received = pending, unexpired, matched by user id or the token's email claim
        sent = the caller's 50 most recent, any status, so outcomes are visible
-POST   /api/v1/invites/{id}/accept   Joins the space immediately -- no approval step,
+POST   /api/v1/invites/{id}/accept   Joins the group immediately -- no approval step,
                                      because naming an email *is* the approval.
                                      403 email_unverified when the token carries
                                      email_verified: false
@@ -1325,7 +1328,7 @@ DELETE /api/v1/invites/{id}          -- inviter revokes a pending invite; needs 
 PUT    /api/v1/invites/{id}/key      Body: { wrapped_space_keys }  -- inviter only, pending only
        Attaches the keyring wrapped for invitee_identity_pubkey. Accept moves it onto
        the new membership (wrapped_by = the inviter) and clears it from the invite, so
-       the member can read the space the moment they join with nobody else online.
+       the member can read the group the moment they join with nobody else online.
        Re-inviting drops a stale wrap rather than reusing it.
 ```
 
@@ -1356,7 +1359,7 @@ sequenceDiagram
     API->>API: add membership (history floor), status=accepted
     API->>R: space:{id} + user:{invitee} space:membership_changed
     API->>R: user:{inviter} invite:updated
-    R-->>O: wrap Space Key for new member (section 7.4)
+    R-->>O: wrap Group Key for new member (section 7.4)
 ```
 
 ### 5.7 Internal Routes
@@ -1463,7 +1466,7 @@ user belongs to. The server resolves the channel set at connect. It re-resolves 
 whenever a `space:membership_changed` for that user passes down their own channel, on
 every replica, for every socket that user has open. A client may also ask, with
 `resubscribe` (below), but nothing depends on it doing so. A socket that joined or
-created a space mid-connection is moved onto its channel either way.
+created a group mid-connection is moved onto its channel either way.
 
 **Server -> Client events:**
 
@@ -1480,7 +1483,7 @@ created a space mid-connection is moved onto its channel either way.
 { "event": "space:join_decided",   "payload": { "space_id": "...", "status": "approved|declined" } }
 { "event": "space:comment",        "payload": { "space_id": "...", "action": "created", "id": "...", "client_id": "...", "entry_type": "clipboard|note", "author_id": "...", "encrypted_body": "...", "wrapped_key": "...", "created_at": 1234567 } }   // action "deleted" carries { space_id, action, id, client_id, entry_type, author_id, deleted_by }
 { "event": "space:history_opened", "payload": { "space_id": "..." } }   // space: channel; owner opened the back catalogue, go re-pull older rows
-{ "event": "space:updated",        "payload": { "space_id": "..." } }   // space: channel; owner changed the icon or colour, re-read the space
+{ "event": "space:updated",        "payload": { "space_id": "..." } }   // space: channel; owner changed the icon or colour, re-read the group
 { "event": "announcement:new",     "payload": { "id": "...", "kind": "...", "title": "...", "body": "...", "data": {}, "created_at": 1234567, "expires_at": 1234567 } }   // one user's channel or broadcast
 { "event": "invite:received",      "payload": { ...InviteOut } }
 { "event": "invite:updated",       "payload": { "invite_id": "...", "status": "accepted|declined|revoked", "space_id": "..." } }
@@ -1498,15 +1501,15 @@ Routing rules worth knowing when implementing a client:
 
 - `sync:entry` is published once to `user:{author}` and once per `space:` channel in the
   entry's `space_ids`. Both carry the same payload, and the **origin device is excluded**
-  from delivery, so a device never receives its own write back. A socket in a space it
+  from delivery, so a device never receives its own write back. A socket in a group it
   also authored into can therefore see the same entry twice; dedupe on
   `(client_id, entry_type)`. The payload is trimmed **per socket**, the same view pull
   gives (section 5.2). The author's sockets get the whole row on either channel. Every
-  other socket sees `space_ids` cut to the spaces it is in, and `wrapped_keys` cut to
-  those spaces' wraps, never `personal`.
+  other socket sees `space_ids` cut to the groups it is in, and `wrapped_keys` cut to
+  those groups' wraps, never `personal`.
 - There is no `sync:delete`. A delete arrives as `sync:entry` with `deleted_at` set.
 - `device:online` / `device:offline` are per-device and go only to the user's own
-  channel. `user:presence` is the per-user fact addressed to that user's spaces, so
+  channel. `user:presence` is the per-user fact addressed to that user's groups, so
   other members' lists stay current without polling REST. `online: true` is published on
   **every** connect, not only on the offline->online edge. `online: false` comes from
   the clean-close path and, for sockets that died without one, from the presence
@@ -1519,29 +1522,29 @@ Routing rules worth knowing when implementing a client:
   must not compute "did the author remove this" from `author_id == removed_by`.** It
   holds one copy and already knows who wrote that copy. Comparing `removed_by` against
   that author is the only answer that is true of the copy in front of the reader.
-  **Why advisory:** the removal record has one row per (space, entry) and can name only
+  **Why advisory:** the removal record has one row per (group, entry) and can name only
   one author, while rows are keyed `(user_id, client_id, entry_type)`. An owner clearing
   every row under one `client_id` may be clearing several authors' rows, and only one of
   them is recorded (the remover's own if present, else the lowest id).
 - `space:entry_removed` is the *fast* path, not the guarantee. The durable record is a
-  `space_entry_removals` row, written in the same transaction that strips the space id
+  `space_entry_removals` row, written in the same transaction that strips the group id
   and returned by `GET /sync/pull` as `removals`. Anyone not connected at the time may
   miss the event, and pub/sub does not buffer for absent subscribers. A member whose
   device was closed learns about the withdrawal from the pull instead, so losing the
   event costs latency, not correctness.
-- `space:membership_changed` is published to the space channel **and** to the affected
-  user's own channel. The joiner is not on the space channel yet, and a removed member
-  may already be off it. Creating a space is the same case with nobody else in it:
+- `space:membership_changed` is published to the group channel **and** to the affected
+  user's own channel. The joiner is not on the group channel yet, and a removed member
+  may already be off it. Creating a group is the same case with nobody else in it:
   `POST /spaces` publishes `action: "joined"` to the creator's own channel alone. That
-  event puts their open socket on the new space channel. Without it, the channel set
+  event puts their open socket on the new group channel. Without it, the channel set
   resolved at connect never grows. The owner would then receive nothing published to
-  their own space (entries, comments, removals, presence, or the next membership change)
+  their own group (entries, comments, removals, presence, or the next membership change)
   until the socket reconnects. `action: "deleted"` is published *before* the row is
   deleted, while the channel still has subscribers.
-- `space:join_requested` goes to the space channel when `members_can_approve` is set,
+- `space:join_requested` goes to the group channel when `members_can_approve` is set,
   and to the owner's own channel when it is not. The fan-out therefore matches who may
   act on it, rather than being filtered client-side. `space:join_decided` is addressed
-  to the requester's own channel: they are not on the space channel, and after a decline
+  to the requester's own channel: they are not on the group channel, and after a decline
   they never will be.
 - `space:rekey` is addressed to one member's own channel and is fire-and-forget: nothing
   retries it. A client that was offline recovers the same keyring from
@@ -1558,7 +1561,7 @@ numbers, invalid JSON, binary) are ignored.
 ### 5.9 Web Page Routes (unversioned, no auth)
 
 ```
-GET /join/{code}          HTML - space invite landing page
+GET /join/{code}          HTML - group invite landing page
 GET /reset?code=<code>    302  - forwards to the reset page on the static site
 ```
 
@@ -1650,20 +1653,20 @@ Push:  client → POST /sync/push [batch] → upsert (client_id dedup), assign s
 Pull:  client → GET /sync/pull?after_ts=<cursor>&limit=200
        server → rows WHERE server_ts > cursor
                 AND ( user_id = me
-                      OR space_ids && ARRAY[<one space I'm in>]        -- one arm per membership,
+                      OR space_ids && ARRAY[<one group I'm in>]        -- one arm per membership,
                          [AND server_ts >= that membership's history_from_ts] )
                 ORDER BY server_ts ASC (+1 for next_cursor)
               + removals WHERE server_ts > cursor
-                AND space_id IN (<spaces I'm in>)                      -- same history floor
+                AND space_id IN (<groups I'm in>)                      -- same history floor
                 ORDER BY server_ts ASC (+1 for its own cursor)
                 next_cursor = min(entry cursor, removal cursor)
        repeat until next_cursor = null → POST /sync/cursor
 ```
 
-The space arm is not redundant with the WebSocket. Without it, an entry another member
+The group arm is not redundant with the WebSocket. Without it, an entry another member
 pushed while this device was offline would never arrive at all, because live fan-out is
 the only other delivery path. The history floor is applied per membership, since the
-same caller may have full history in one space and post-join-only in another.
+same caller may have full history in one group and post-join-only in another.
 
 Each accepted entry gets its own `server_ts`. Cursor comparisons are strict (`>`) on pull, and the cursor
 write only moves forward (`POST /sync/cursor` ignores a lower value).
@@ -1716,7 +1719,7 @@ How each one behaves:
   from my devices" for a received entry working at quota, because that hide is a
   brand-new tombstone row.
   **Why:** a tombstone adds nothing to a count that excludes tombstones, and it is the
-  thing that frees space. A cap that blocks its own remedy is one the user cannot get
+  thing that frees group. A cap that blocks its own remedy is one the user cannot get
   out from under.
 - **`account_full` (tombstones)** caps tombstones at three times the live-row cap, so an
   account cannot grow the table without bound through deletes. It refuses only a
@@ -1724,7 +1727,7 @@ How each one behaves:
   Reviving a tombstone (a push with `deleted_at` null onto a deleted row) makes a live
   row again, so it needs a free live slot, like an insert.
 - **Whose rows count.** Both per-account limits count rows by `user_id`. An entry
-  somebody else shared into your space is **their** row on **their** account, and does
+  somebody else shared into your group is **their** row on **their** account, and does
   not count against you. The storage quota follows the same rule
   ([section 2.4](#24-blobs-srcblobs)): you are charged for what you uploaded, nothing
   else. The account screen shows both as bars side by side for that reason.
@@ -1740,8 +1743,8 @@ startup/reconnect, queues pushes while offline, and applies WS events as they ar
 
 The invariant: entry payloads reach the server (and Supabase) as **ciphertext only**,
 never as plaintext content, note titles, or labels. The client generates, wraps and
-unwraps all key material. Space *names* are the deliberate exception: `spaces.name` is
-plaintext. An invitee is shown the space name before they join, and therefore before
+unwraps all key material. Group *names* are the deliberate exception: `spaces.name` is
+plaintext. An invitee is shown the group name before they join, and therefore before
 they hold any key that could decrypt it. See [section 7.5](#75-server-visibility) for
 the full visibility list.
 
@@ -1863,7 +1866,7 @@ That option does not exist here and must not be added.
 
 ### 7.2 Content Encryption - the per-entry CEK envelope
 
-Content is **not** encrypted under the UMK or under a Space Key. Every entry gets its own
+Content is **not** encrypted under the UMK or under a Group Key. Every entry gets its own
 random 32-byte **content encryption key (CEK)**. The content is encrypted exactly once
 under it, and the CEK is then wrapped once per reader:
 
@@ -1882,9 +1885,9 @@ where wrap(k, key) = base64( nonce || AES-256-GCM(key=k, base64(key), aad="key-w
 
 What the envelope buys:
 
-- **Cheap, consistent fan-out.** Sharing the same entry into three spaces adds three
+- **Cheap, consistent fan-out.** Sharing the same entry into three groups adds three
   60-odd-byte wraps, not three copies of the ciphertext, and every reader decrypts
-  byte-identical content. Re-sharing an existing entry into a new space means re-pushing
+  byte-identical content. Re-sharing an existing entry into a new group means re-pushing
   it with an extra wrap; the ciphertext does not change.
 - **Bound ciphertext.** `aad=client_id` binds the ciphertext to its entry, so a row's
   content cannot be moved onto a different `client_id` without breaking the GCM tag.
@@ -1895,7 +1898,7 @@ What the envelope buys:
 
 1. Try `wrapped_keys["personal"]` against the UMK.
 2. If that is absent or fails, walk the entry's `space_ids` and trial-decrypt
-   `wrapped_keys[space_id]` against each key in that space's keyring, newest first.
+   `wrapped_keys[space_id]` against each key in that group's keyring, newest first.
 3. If the CEK unwraps under no held key, skip the entry; do not drop it. A later
    `space:rekey` or `GET /spaces` can make it readable.
 
@@ -1904,7 +1907,7 @@ or version number has to be carried on the wire.
 
 `encrypted_metadata` encodes `{ groups, pinned, label }` for a clipboard entry and
 `{ title, groups, pinned }` for a note, under the same CEK. `groups` here is the app's
-*local* entry-grouping feature and has nothing to do with sharing. An entry's space
+*local* entry-grouping feature and has nothing to do with sharing. An entry's group
 routing is deliberately *not* in there: the server has to read `space_ids` in the clear
 to fan out at all.
 
@@ -1916,9 +1919,9 @@ to fan out at all.
 3. The new device derives the same secret and unwraps the UMK. The server stores
    `wrapped_umk` but can never unwrap it (holds no private key).
 
-### 7.4 Space Key Distribution and Rekey
+### 7.4 Group Key Distribution and Rekey
 
-Every space has a **Space Key**: a random 32-byte key held in client memory, **minted** by
+Every group has a **Group Key**: a random 32-byte key held in client memory, **minted** by
 the owner and handed over by **any member who holds it**. It never encrypts content
 directly; it only wraps per-entry CEKs
 ([section 7.2](#72-content-encryption---the-per-entry-cek-envelope)). A member's copy is
@@ -1943,7 +1946,7 @@ The rules:
   server skips a non-owner's write onto a row that already holds a wrap, and always onto
   the owner's row. Reconcile only ever wraps for members with `has_space_key = false`.
   Honest clients therefore lose nothing, and a member cannot overwrite someone's working
-  ring with a key that is not this space's. Why distribution was widened from owner-only
+  ring with a key that is not this group's. Why distribution was widened from owner-only
   to any keyholder is recorded in the website design record.
 - **Verifying a received ring.** The owner writes `spaces.key_fingerprint` when it mints.
   A recipient checks the unwrapped ring against it before adopting it. A mismatch is
@@ -1951,14 +1954,14 @@ The rules:
   needs no check.
   **Why:** the server stores whatever wrap it is handed and cannot check it. With more
   than one possible writer, a member could hand a newcomer a key that is not this
-  space's. The unwrap would succeed, and the victim would silently decrypt nothing.
+  group's. The unwrap would succeed, and the victim would silently decrypt nothing.
 - **The keyring.** `space_memberships.wrapped_space_keys` is a JSON *array*, newest key
   first, and every distribution sends the whole ring. Older keys must survive a rekey,
   or entries written under them become permanently unreadable. They exist nowhere but in
   client memory and these wraps.
 
 **Reconcile** runs on login, on WebSocket connect, on `space:rekey`, and after any
-membership change. Every member runs it, for each space it is in, given `GET /spaces`:
+membership change. Every member runs it, for each group it is in, given `GET /spaces`:
 
 1. Recover the local ring by unwrapping `my_wrapped_space_keys` against the public key
    `my_wrapped_by` names. Verify it against `key_fingerprint`; on mismatch, refuse and
@@ -1973,7 +1976,7 @@ membership change. Every member runs it, for each space it is in, given `GET /sp
 Distribution only happens while someone lacks keys, so the `space:rekey` events the
 server echoes back cannot drive an endless reconcile loop. A member who cannot yet be
 helped is retried on a backoff. Any keyholder coming online is another chance, and in a
-space with more than one person, somebody nearly always is.
+group with more than one person, somebody nearly always is.
 
 **Rekey on departure.** When a member is removed or leaves, the server deletes the
 membership and sets `spaces.rekey_requested_at`. That is the entire server-side
@@ -1985,7 +1988,7 @@ Everybody else keeps their wrap of the current key until then, and any of them c
 it to a new member. When the new key arrives, the server drops the old wraps, so a member
 the owner's request left out is waiting for the new key and not left with the old one.
 **Why:** a ring lives nowhere but in memory and in these wraps. Clearing them at the
-departure left a member who restarted, or had just joined, unable to read the space until
+departure left a member who restarted, or had just joined, unable to read the group until
 the owner's app next ran.
 
 Revocation is **best-effort by construction**, and the edges are real:
@@ -2024,9 +2027,9 @@ sequenceDiagram
 
 ### 7.5 Server Visibility
 
-Server sees: entry type/kind, timestamps, `pinned`, blob keys and sizes, which spaces
-an entry was shared into (`space_ids`), space membership (which user is in which space),
-space names, invitee emails, and public keys.
+Server sees: entry type/kind, timestamps, `pinned`, blob keys and sizes, which groups
+an entry was shared into (`space_ids`), group membership (which user is in which group),
+group names, invitee emails, and public keys.
 
 The one plaintext exception is `announcements` ([section 16](#16-announcements)): rows
 the *server itself* wrote, so there was never a plaintext of the user's to protect.
@@ -2035,7 +2038,7 @@ The action log adds, for a limited time, which device sent an item, which device
 it, and how long each step took ([section 4.14](#414-settings-plans-admins-and-the-action-log)).
 
 Server never sees: `encrypted_content`, `encrypted_metadata`,
-`user_settings.encrypted_blob`, the UMK, any CEK, or any Space Key. `wrapped_keys` and
+`user_settings.encrypted_blob`, the UMK, any CEK, or any Group Key. `wrapped_keys` and
 `wrapped_space_keys` pass through as opaque strings. The server stores and echoes them
 without parsing, and holds no private key that could open either. Send filters and
 auto-copy live in the encrypted settings blob, so the server cannot tell why a given
@@ -2054,12 +2057,12 @@ owns the byte layouts, in
 | | Format 2 (sections 7.1 to 7.4) | Format 3 |
 |---|---|---|
 | Who wrote an item | The server says so | The author signs it, and every device checks |
-| Who is in a space | The server's member list | A list signed by the owner |
+| Who is in a group | The server's member list | A list signed by the owner |
 | Other people's keys | Taken from the server each time | Remembered from the first time. A change is noticed |
-| Handing over a Space Key | X25519 | X-Wing, which is X25519 together with ML-KEM-768, and signed by the sender |
+| Handing over a Group Key | X25519 | X-Wing, which is X25519 together with ML-KEM-768, and signed by the sender |
 | Keys for one item | One key for content and metadata | A separate key for content, metadata and file, all from the item's key |
 | What is tied to the content | The item's id | The id, author, type, times, pin and version |
-| Deleting, or removing from a space | A plain request | Signed by the author. The owner can sign a removal from their space |
+| Deleting, or removing from a group | A plain request | Signed by the author. The owner can sign a removal from their group |
 | Item order | A push can name the `server_ts` it started from | The version is inside the signed item, so an old copy cannot pass as new |
 
 **What stays the same:** the password, recovery and device envelopes of the master key, one
@@ -2068,16 +2071,16 @@ random key per item, and AES-256-GCM for content.
 | Object | Signed by | Lets a device check without trusting the server |
 |---|---|---|
 | Identity bundle | the account | which public keys belong to an account it pinned |
-| Member list | the space's owner | who is in the space, and which Space Key is current |
+| Member list | the group's owner | who is in the group, and which Group Key is current |
 | Approval | the owner, or a member allowed to approve | why somebody is in who is not on the list yet |
 | Item record | the author | who wrote the item, its version, and what is in it |
-| Space share | the author | that the author chose this space |
-| Space removal | the author or the owner | who took the item out |
+| Group share | the author | that the author chose this group |
+| Group removal | the author or the owner | who took the item out |
 
 What the server enforces:
 
 - **One key change at a time.** A new list must be the current revision plus one and carry
-  the hash of the current list. The check and the write happen under a lock on the space,
+  the hash of the current list. The check and the write happen under a lock on the group,
   and the key wraps are saved with the list. A second device gets `list_changed`, reads the
   first one's list, and uses that key.
 - **A member without a wrap is waiting, not an error.** Any member with the key can send it
@@ -2092,7 +2095,7 @@ What the server enforces:
 **How an account moves.** The app does it, after `v3_enabled` is turned on. It reads its own
 format 2 rows, seals each one as format 3, and pushes it with the row's `server_ts` as
 `base_ts`. A row that changed since is refused with `newer_version`, and the app reads it
-again. Items in a space whose owner has no member list yet stay in format 2 until there is
+again. Items in a group whose owner has no member list yet stay in format 2 until there is
 one. The account marker comes last.
 
 These checks stop broken and forged objects early. They are not what protects a user from
@@ -2214,7 +2217,7 @@ The jobs:
 - **Presence sweep** (every 60 s) - scan `user:*:devices`. For members whose
   `presence:{uid}:{did}` key has expired, `SREM` and publish `device:offline`. When that
   leaves the user with no device online, also publish `user:presence` offline to every
-  space they belong to.
+  group they belong to.
 - **Unreferenced blob release** (hourly) - un-confirm confirmed blobs older than 7 days
   that no live entry references, so they stop counting against the quota. The next
   orphan cleanup deletes them.
@@ -2227,12 +2230,12 @@ The jobs:
   90 days. A device offline longer than that is told by `removals_incomplete`.
 - **Tombstone pruning** (hourly) - delete a deleted entry's row once every device that
   could hold the entry has a cursor past the deletion. Those are the author's devices and
-  the devices of everyone in the entry's spaces. A device that made no request for 180
+  the devices of everyone in the entry's groups. A device that made no request for 180
   days is not waited for. When it comes back, `removals_incomplete` tells it to compare
   what it has with the account. A tombstone that hides somebody else's entry
   ([section 5.2](#52-sync)) stays for as long as that entry does, or the entry would come back.
 
-Email (space invites) is sent separately via FastAPI `BackgroundTasks`. It is
+Email (group invites) is sent separately via FastAPI `BackgroundTasks`. It is
 best-effort: failures are logged, not surfaced to the request.
 
 Every message is rendered from `src/web/templates/email_shell.html` plus a body
@@ -2250,9 +2253,9 @@ Deployment topology, environment variables, and cost live in [`DEPLOY.md`](DEPLO
 
 ---
 
-## 15. Spaces Design
+## 15. Groups Design
 
-A space is a named room any number of users can join, where every member sees the entries
+A group is a named room any number of users can join, where every member sees the entries
 other members send in, in real time. It is the **only** sharing primitive. The earlier
 split between persistent pool groups and ephemeral Live Share sessions is gone, along with
 `group_type`, `max_members`, and server-side `share_scope`.
@@ -2261,22 +2264,22 @@ split between persistent pool groups and ephemeral Live Share sessions is gone, 
 same fan-out. The only real differences were a member cap and a scope column the server
 stored but never enforced. Both were removed rather than kept as configuration.
 
-### 15.1 Personal Sync vs Spaces
+### 15.1 Personal Sync vs Groups
 
 They are separate concerns on the same pipe, distinguished by one field:
 
 - **Personal sync** - an entry with `space_ids = []`. Reaches only the author's own
   devices, over `user:{uid}`. This is the baseline: everything a client captures syncs
-  personally, whether or not any space exists.
-- **A space** - an entry with one or more `space_ids`. Still reaches the author's own
-  devices, *and* every member of each listed space. The same row serves both, because the
-  CEK envelope carries a `"personal"` wrap alongside the per-space wraps
+  personally, whether or not any group exists.
+- **A group** - an entry with one or more `space_ids`. Still reaches the author's own
+  devices, *and* every member of each listed group. The same row serves both, because the
+  CEK envelope carries a `"personal"` wrap alongside the per-group wraps
   ([section 7.2](#72-content-encryption---the-per-entry-cek-envelope)).
 
-Nothing enters a space implicitly. The client decides per entry, from its own send
+Nothing enters a group implicitly. The client decides per entry, from its own send
 filters, and the server has no view into that decision.
 
-### 15.2 Establishing a Space
+### 15.2 Establishing a Group
 
 ```
 Owner   → POST /api/v1/spaces { name, share_history }
@@ -2295,26 +2298,26 @@ inviter.
 
 ### 15.3 Live Entry Fan-out
 
-A client sends an entry into a space by listing the space in `space_ids`, adding that
-space's wrap to `wrapped_keys`, and pushing as normal. The server stores the row and
+A client sends an entry into a group by listing the group in `space_ids`, adding that
+group's wrap to `wrapped_keys`, and pushing as normal. The server stores the row and
 publishes `sync:entry` to `user:{author}` and to each `space:{id}`. Every member's socket
 receives it and unwraps the CEK locally. Members who were offline pick the same row up
-on their next `GET /sync/pull` through the space arm ([section 6.2](#62-push--pull)),
+on their next `GET /sync/pull` through the group arm ([section 6.2](#62-push--pull)),
 subject to their history floor.
 
 ### 15.4 Leaving, Removal, and Deletion
 
 - `DELETE /spaces/{id}/members/{uid}` - the owner removing a member, or a member removing
   themselves. Both set `spaces.rekey_requested_at`, which is what drives the rekey
-  ([section 7.4](#74-space-key-distribution-and-rekey)). The owner cannot leave their own
-  space.
+  ([section 7.4](#74-group-key-distribution-and-rekey)). The owner cannot leave their own
+  group.
 - `DELETE /spaces/{id}` - owner only. `space:membership_changed` with `action: "deleted"`
   is published first, while the channel still has subscribers. Then the row goes, and
   memberships and invites cascade.
 
-Deleting a space does not delete its entries. Rows keep their `space_ids`, but with no
-memberships left the space arm of the pull query matches nobody. Clients drop keyrings
-for spaces that no longer come back from `GET /spaces`, zeroizing the key bytes. What
+Deleting a group does not delete its entries. Rows keep their `space_ids`, but with no
+memberships left the group arm of the pull query matches nobody. Clients drop keyrings
+for groups that no longer come back from `GET /spaces`, zeroizing the key bytes. What
 members already decrypted stays in their local history. That is a deliberate consequence
 of client-side storage, not a gap to be closed server-side.
 
@@ -2384,7 +2387,7 @@ points to its home; the mechanism and any values live there, not here.
 - [x] Server stores only ciphertext for entry content, metadata, and blobs ([section 7.5](#75-server-visibility)).
 - [x] Per-entry content keys with an item-bound AAD, and a separate key-wrap AAD, so a wrap cannot be replayed as content or vice versa ([section 7.2](#72-content-encryption---the-per-entry-cek-envelope)).
 - [x] Blob downloads are member-scoped, and a miss returns 404 not 403 so a key's existence is not confirmed ([section 5.4](#54-blob-routes), `docs/permissions.md`).
-- [ ] Space Key revocation is best-effort: a departed member keeps what they already decrypted until the owner is next online to rekey ([section 7.4](#74-space-key-distribution-and-rekey)).
+- [ ] Group Key revocation is best-effort: a departed member keeps what they already decrypted until the owner is next online to rekey ([section 7.4](#74-group-key-distribution-and-rekey)).
 - [x] Presigned upload/download URLs are short-lived ([section 5.4](#54-blob-routes)).
 - [x] Per-entry size cap and per-user storage quota enforced server-side ([section 6.3](#63-size-and-row-limits)).
 - [x] `SUPABASE_SERVICE_ROLE_KEY` is server-only and never returned to clients.

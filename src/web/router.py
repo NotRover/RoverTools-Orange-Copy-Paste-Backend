@@ -99,7 +99,7 @@ async def join_page(request: Request, code: str) -> HTMLResponse:
     body = _JOIN.replace("__CODE__", html.escape(spaces_service.format_invite_code(normalized))).replace(
         "__DEEP_LINK__", deep_link
     )
-    return _render("Join a space in Orange Copy Paste", body)
+    return _render("Join a group in Orange Copy Paste", body)
 
 
 @router.get("/reset")

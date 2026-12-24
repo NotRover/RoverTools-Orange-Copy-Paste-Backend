@@ -95,7 +95,7 @@ naming a new kind before every installed build knows about it.
 In practice `announcement` is right for a notice from us, and `reminder` for a
 nudge about something the user could act on. The other three are what the app
 raises for itself; sending one from here will file your message alongside real
-space and sync events, which is usually not what you want.
+group and sync events, which is usually not what you want.
 
 ### `ttl_ms`
 

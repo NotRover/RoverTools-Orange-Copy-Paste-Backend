@@ -34,7 +34,7 @@ _MAIL_TEST = web.read_template("email_test.html")
 # A fixed subject: the inviter's display name is chosen by whoever holds the
 # account, and a subject line is the part of a mail a spam filter and a reader
 # judge it by. The name appears in the body only, cut to this many characters.
-_INVITE_SUBJECT = "You have been invited to a space in Orange Copy Paste"
+_INVITE_SUBJECT = "You have been invited to a group in Orange Copy Paste"
 _INVITER_NAME_MAX = 64
 
 _DEFAULT_FOOTER = "Sent by Orange Copy Paste. You can ignore this message if it was not meant for you."
@@ -210,14 +210,14 @@ def send_sharing_invite(
     inviter = escape(from_name) or "Someone"
     body = _MAIL_INVITE.replace("__INVITEE__", invitee)
     html = _render_mail(
-        f"{inviter} invited you to a space",
+        f"{inviter} invited you to a group",
         body,
         "Sent by Orange Copy Paste because someone entered your email address.",
     )
     text = (
         f"Hi {invitee_name or 'there'},\n\n"
-        f"{from_name or 'Someone'} invited you to a space in Orange Copy Paste.\n\n"
-        "To join, open Orange Copy Paste, go to Spaces, click Invites, then Accept. "
+        f"{from_name or 'Someone'} invited you to a group in Orange Copy Paste.\n\n"
+        "To join, open Orange Copy Paste, go to Groups, click Invites, then Accept. "
         "The invite is also in your notifications, with a Join button.\n\n"
         "The invite expires in 72 hours.\n"
     )

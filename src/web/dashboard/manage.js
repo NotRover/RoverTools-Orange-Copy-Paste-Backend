@@ -189,7 +189,7 @@ export async function email({ can }) {
         ? [["Mail server", `${e.smtp_host}:${e.smtp_port}`], ["Login", e.smtp_credentials_set ? "set" : "missing"]]
         : [["Brevo key", e.brevo_api_key_set ? "set" : "missing"]]),
     ]),
-    h("p", { className: "muted more" }, "This is for space invites. Supabase sends the sign-up and password emails."),
+    h("p", { className: "muted more" }, "This is for group invites. Supabase sends the sign-up and password emails."),
     outcome,
   ];
 }

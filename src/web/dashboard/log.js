@@ -60,7 +60,7 @@ export async function trace(_, traceId) {
         ["Sent by device", a.device_id ? h("code", {}, a.device_id) : "unknown"],
         ["Size", bytes(a.size_bytes)],
         ["Time to reach the server", a.ms == null ? "not reported" : `${number(a.ms)} ms`],
-        ["Spaces", a.space_ids.length ? a.space_ids.map((s) => h("div", {}, h("code", {}, s))) : "none"],
+        ["Groups", a.space_ids.length ? a.space_ids.map((s) => h("div", {}, h("code", {}, s))) : "none"],
       ]),
       h("h2", {}, "Where it went"),
       table(["Device", "State", "Reason", ["Time", "num"]], devices.map((d) => [
@@ -68,7 +68,7 @@ export async function trace(_, traceId) {
         d.reason ?? "", d.ms == null ? "-" : `${number(d.ms)} ms`,
       ]), "No devices to show. Devices added later or signed out since are left out."),
       others.reached > 0 && h("p", { className: "more" },
-        `Other people's devices in its spaces: reached ${others.reached}, saved on ${others.applied}, could not be used on ${others.rejected}.`),
+        `Other people's devices in its groups: reached ${others.reached}, saved on ${others.applied}, could not be used on ${others.rejected}.`),
     ]).flat(),
   ].flat();
 }
