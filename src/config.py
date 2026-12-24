@@ -112,9 +112,14 @@ class Settings(BaseSettings):
     # ── Admin ─────────────────────────────────────────────────────────────────────
     admin_api_key: str = ""  # Required for /internal/* admin endpoints; empty disables them (503)
 
-    # Who may sign in to the admin API, as Google account emails separated by commas. Empty
-    # lets nobody in. What each one may do is their role in `admin_users`.
+    # Who may use the dashboard, as emails separated by commas. Empty lets nobody in. Each
+    # one may do everything, unless the Admins screen gives them a smaller role.
     admin_emails: str = ""
+    # The Cloudflare Access application in front of the dashboard: the team name (the
+    # `<team>` in `<team>.cloudflareaccess.com`) and the application's AUD tag. Both are
+    # needed before anyone can use the dashboard.
+    cloudflare_access_team: str = ""
+    cloudflare_access_aud: str = ""
     # The Docker socket proxy, for the dashboard's list of containers and images. Empty
     # turns that list off. Never the socket itself.
     docker_api_url: str = ""

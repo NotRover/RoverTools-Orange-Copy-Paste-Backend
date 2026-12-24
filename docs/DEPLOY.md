@@ -621,7 +621,7 @@ Create a project, then collect these values.
 | Connection string (URI) | Settings -> Database | `DATABASE_URL` |
 | Project URL | Settings -> API Keys | `SUPABASE_URL` |
 | Secret key (`sb_secret_...`) | Settings -> API Keys | `SUPABASE_SERVICE_ROLE_KEY` |
-| Publishable (anon) key | Settings -> API Keys | `SUPABASE_ANON_KEY` *(public; the dashboard needs it to sign in)* |
+| Publishable (anon) key | Settings -> API Keys | `SUPABASE_ANON_KEY` *(public; self-hosted apps read it)* |
 | Legacy JWT secret | Settings -> JWT Keys | `SUPABASE_JWT_SECRET` *(usually blank - see below)* |
 
 **Direct host vs pooler.** Supabase's direct host (`db.<ref>.supabase.co`) resolves to
@@ -1013,8 +1013,8 @@ from `.env.example`:
 - `REDIS_URL` = `redis://:<password>@redis:6379/0`; `REDIS_PASSWORD` also set for the redis
   service's `--requirepass`.
 - `SUPABASE_URL`, `SUPABASE_JWT_AUDIENCE`, (`SUPABASE_JWT_SECRET` only for a pre-2025-10
-  project), `SUPABASE_SERVICE_ROLE_KEY`, and `SUPABASE_ANON_KEY` (public; the dashboard
-  signs in with it, and self-hosted apps read it from `/.well-known/orange-copy-paste.json`).
+  project), `SUPABASE_SERVICE_ROLE_KEY`, and `SUPABASE_ANON_KEY` (public; self-hosted
+  apps read it from `/.well-known/orange-copy-paste.json`).
 - `S3_ENDPOINT_URL`, `S3_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`.
 - `BREVO_API_KEY`, `EMAIL_FROM` (or the SMTP set).
 - `ADMIN_API_KEY`.
@@ -1022,8 +1022,9 @@ from `.env.example`:
   never switches on development behaviour.
 - `DATABASE_URL`, `REDIS_URL`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` have no
   default: the API refuses to start without them.
-- `ADMIN_EMAILS` - Google account emails that may sign in as admins. Empty lets nobody in
-  (section 12).
+- `ADMIN_EMAILS` - emails that may use the dashboard. Empty lets nobody in (section 12).
+- `CLOUDFLARE_ACCESS_TEAM`, `CLOUDFLARE_ACCESS_AUD` - the Cloudflare Access application in
+  front of the dashboard. Without both, the dashboard answers 503 (section 12).
 - `CLOUDFLARE_TUNNEL_TOKEN` - read by **cloudflared**, never by the app. Anyone holding it can
   run the dashboard's tunnel, so treat it as a password (section 12).
 - `ALERT_DISCORD_WEBHOOK` - read by `deploy/alarms.py` and `deploy.sh`. Optional; unset
@@ -1125,16 +1126,17 @@ the sync log, admins, the audit log, email, the server's CPU, memory and disk fo
 dashboard is too, and the alarms below are what tells you.
 
 The box does not publish it. A Cloudflare tunnel is the only way in, and Cloudflare Access
-asks for a login before any request reaches the box. The API then checks all of this on every
-request, so a mistake in Cloudflare does not open the dashboard:
+asks for a login before any request reaches the box. That login is the only one. The API then
+checks on every request that Access really let it through, so a mistake in Cloudflare does
+not open the dashboard:
 
-1. The sign-in came from Google in the last 12 hours, for an email in `ADMIN_EMAILS`. No
-   password is accepted.
-2. The account has a role, which says what it may do.
+1. The `Cf-Access-Jwt-Assertion` header is signed by your team's Cloudflare keys and made for
+   this application (its AUD tag), and has not run out.
+2. The email in it is in `ADMIN_EMAILS`. Everyone there may do everything, unless the
+   **Admins** screen gives them a smaller role.
 
 Ten refused tries lock an address out for 15 minutes. Caddy removes the shared admin key, so
-that key only works on the box. The Google account is the lock here, so turn on two-step
-verification for it.
+that key only works on the box, and it can only read.
 
 **Put the dashboard behind Cloudflare.** Any domain on your Cloudflare account works. The API
 keeps its own address and does not go through Cloudflare. Do this in order: a route made
@@ -1161,31 +1163,26 @@ before its Access application is open to everyone until you add one.
 6. Open `https://admin.example.com` in a private window. Cloudflare's login must appear, not
    the dashboard's. If the dashboard appears, delete the route and check steps 2 and 3.
 
-**Make yourself an admin.**
+**Let the API check the login.** Do this once, after the steps above.
 
-1. In Supabase, under **Authentication**, check that Google sign-in is on.
-2. In the redirect URLs there, add `https://admin.example.com/`. Without
-   it, Google sends you to the wrong page after you sign in.
-3. On the box, add your email and Supabase's publishable key (section 7a). Without the key
-   the dashboard cannot start a sign-in:
+1. Your team name is the `<team>` in the `<team>.cloudflareaccess.com` address the login page
+   shows. It is also under **Zero Trust > Settings > Team name and domain**.
+2. In **Zero Trust > Access controls > Applications**, select **Edit** on the dashboard's
+   application. Under **Additional settings**, copy the **Application Audience (AUD) Tag**.
+3. On the box, add both and your email, then deploy:
 
    ```bash
    cd ~/app
    echo 'ADMIN_EMAILS=you@example.com' >> .env
-   echo 'SUPABASE_ANON_KEY=<the publishable key>' >> .env
+   echo 'CLOUDFLARE_ACCESS_TEAM=<team>' >> .env
+   echo 'CLOUDFLARE_ACCESS_AUD=<the AUD tag>' >> .env
    ./deploy/deploy.sh --force
    ```
 
-4. Open the dashboard, and sign in with Google.
-5. The page says the account is not an admin yet and shows a command with your account id.
-   Run it on the box, then press **Check again**:
+4. Open the dashboard. After Cloudflare's emailed code it opens straight away.
 
-   ```bash
-   docker compose -f docker-compose.prod.yml exec api python -m src.admin.grant <account-id> operate "Your Name"
-   ```
-
-From then on `X-Admin-Key` can only read. Add later admins on the **Admins** screen, after
-adding their email to `ADMIN_EMAILS`. Roles and routes:
+To add an admin, add their email to `ADMIN_EMAILS` and to the Access policy. To remove one,
+take it out of both. Roles and routes:
 [`architecture.md` section 5.7](architecture.md#57-internal-routes).
 
 **Check the server figures once.** They are read from inside the API container. These two
@@ -1483,9 +1480,11 @@ nearly every case:
 - **Dashboard address** - a Cloudflare tunnel with Access in front, for the dashboard only.
   The API stays on Caddy, for the reasons under Ingress below. An IP list was rejected
   because home addresses change.
-- **Dashboard sign-in** - Google with a list of allowed emails. An authenticator code on top was
-  dropped in `2.3.1`: Cloudflare Access already asks for an emailed code first.
-  There is no password form, so there is no password to guess.
+- **Dashboard sign-in** - the Cloudflare Access login alone, since `2.3.2`. The API checks
+  Access's signed token itself, so a route left open by mistake still lets nobody in. A
+  Google sign-in and an authenticator code on top were tried and dropped: each was a second
+  login in front of the same person. There is no password form, so there is no password to
+  guess.
 
 **Settled 2026-08-24:**
 

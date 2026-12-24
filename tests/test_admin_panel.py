@@ -2,24 +2,32 @@
 
 import time
 import uuid
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import jwt
+
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 from src import operating_settings, supabase_admin
 from src.accounts import service as accounts
-from src.admin import access
+from src.admin import access, cloudflare
 from src.admin import users as admin_users
 from src.admin.models import AdminAudit, AdminUser
 from src.auth.models import Profile
 from src.config import settings
-from tests.conftest import make_token
 
 A = "/internal/v1/admin"
 WHY = {"reason": "asked by the user"}
 KEY = {"X-Admin-Key": "shared-key-for-tests"}
+
+
+TEAM = "https://team.cloudflareaccess.com"
+SIGNER = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+STRANGER = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
 @pytest.fixture(autouse=True)
@@ -28,22 +36,29 @@ def _clean(monkeypatch):
     monkeypatch.setattr(operating_settings, "_stored", {})
     accounts.forget()
     monkeypatch.setattr(settings, "admin_emails", "other@example.com, Admin@Example.com")
+    # Access is off until a test signs somebody in, so the shared key can still write.
+    monkeypatch.setattr(settings, "cloudflare_access_team", "")
+    monkeypatch.setattr(settings, "cloudflare_access_aud", "")
+    monkeypatch.setattr(cloudflare, "_keys", lambda url: SimpleNamespace(
+        get_signing_key_from_jwt=lambda token: SimpleNamespace(key=SIGNER.public_key())))
     yield
     accounts.forget()
 
 
-def _amr(method: str = "oauth", age: int = 0) -> list[dict]:
-    return [{"method": method, "timestamp": int(time.time()) - age}]
+def _access(email: str | None, key=SIGNER, **claims) -> dict:
+    """What Cloudflare Access adds to a request it let through."""
+    settings.cloudflare_access_team, settings.cloudflare_access_aud = "team", "the-aud"
+    now = int(time.time())
+    body = {"aud": ["the-aud"], "iss": TEAM, "iat": now, "exp": now + 3600, "email": email, **claims}
+    return {"Cf-Access-Jwt-Assertion": jwt.encode(body, key, algorithm="RS256", headers={"kid": "k1"})}
 
 
-GOOGLE = {"email": "admin@example.com", "amr": _amr()}
-
-
-async def _admin(db, role: str, **claims) -> dict:
-    uid = uuid.uuid4()
-    db.add(AdminUser(user_id=uid, name=f"Test {role}", role=role, created_at=0))
+async def _admin(db, role: str, email: str | None = None) -> dict:
+    email = email or f"{uuid.uuid4().hex[:8]}@example.com"
+    settings.admin_emails += f", {email}"
+    db.add(AdminUser(user_id=access.admin_id(email), name=f"Test {role}", role=role, created_at=0))
     await db.commit()
-    return {"Authorization": f"Bearer {make_token(str(uid), **GOOGLE | claims)}"}
+    return _access(email)
 
 
 def _h(auth: dict) -> dict:
@@ -58,18 +73,38 @@ async def _audit(db) -> list[tuple[str, str, str | None]]:
 # ── Who gets in ───────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("claims,detail", [
-    ({"amr": _amr("password")}, "google_required"),
-    ({"amr": None}, "google_required"),
+@pytest.mark.parametrize("token,detail", [
     ({"email": "stranger@example.com"}, "email_not_allowed"),
-    ({"email": None}, "email_not_allowed"),
-    ({"amr": _amr(age=12 * 3600 + 60)}, "sign_in_expired"),
-    ({"amr": [{"method": "oauth"}]}, "sign_in_expired"),
+    ({"email": None}, "access_required"),
+    ({"email": "admin@example.com", "aud": ["another-app"]}, "access_required"),
+    ({"email": "admin@example.com", "iss": "https://other.cloudflareaccess.com"}, "access_required"),
+    ({"email": "admin@example.com", "exp": int(time.time()) - 120}, "access_required"),
+    ({"email": "admin@example.com", "key": STRANGER}, "access_required"),
 ])
-async def test_an_admin_signs_in_with_google_and_an_allowed_email(client, db, claims, detail):
-    assert (await client.get(f"{A}/users", headers=await _admin(db, "view"))).status_code == 200
-    r = await client.get(f"{A}/users", headers=await _admin(db, "operate", **claims))
+async def test_only_a_cloudflare_sign_in_for_an_allowed_email_gets_in(client, token, detail):
+    email = token.pop("email")
+    r = await client.get(f"{A}/users", headers=_access(email, **token))
     assert (r.status_code, r.json()["detail"]) == (403, detail)
+
+
+async def test_an_unsigned_token_is_refused(client):
+    _access("admin@example.com")
+    forged = jwt.encode({"aud": ["the-aud"], "iss": TEAM, "email": "admin@example.com", "iat": 0, "exp": 2**40}, "x", algorithm="HS256")
+    r = await client.get(f"{A}/users", headers={"Cf-Access-Jwt-Assertion": forged})
+    assert (r.status_code, r.json()["detail"]) == (403, "access_required")
+
+
+async def test_an_allowed_email_is_a_full_admin_until_given_a_role(client, db):
+    r = await client.get(f"{A}/me", headers=_access("ADMIN@example.com"))
+    assert r.json() == {"name": "admin@example.com", "role": "operate"}
+    assert (await client.get(f"{A}/me", headers=await _admin(db, "view"))).json()["role"] == "view"
+
+
+async def test_without_access_set_up_nobody_gets_in(client):
+    h = _access("admin@example.com")
+    settings.cloudflare_access_aud = ""
+    r = await client.get(f"{A}/me", headers=h)
+    assert (r.status_code, r.json()["detail"]) == (503, "access_not_set_up")
 
 
 async def test_no_admin_route_answers_without_a_sign_in(client, monkeypatch):
@@ -87,8 +122,9 @@ async def test_no_admin_route_answers_without_a_sign_in(client, monkeypatch):
 
 
 async def test_an_empty_email_list_lets_nobody_in(client, db, monkeypatch):
+    h = await _admin(db, "operate")
     monkeypatch.setattr(settings, "admin_emails", "")
-    r = await client.get(f"{A}/users", headers=await _admin(db, "operate"))
+    r = await client.get(f"{A}/users", headers=h)
     assert (r.status_code, r.json()["detail"]) == (403, "email_not_allowed")
 
 
@@ -98,13 +134,7 @@ async def test_guessing_locks_the_address_out(client, db):
     assert (await client.get(f"{A}/me", headers=good)).status_code == 429
 
 
-async def test_an_allowed_email_still_needs_a_role(client):
-    h = {"Authorization": f"Bearer {make_token(str(uuid.uuid4()), **GOOGLE)}"}
-    r = await client.get(f"{A}/users", headers=h)
-    assert (r.status_code, r.json()["detail"]) == (403, "not_an_admin")
-
-
-async def test_the_shared_key_only_reads_once_there_is_a_named_admin(client, db, auth_headers):
+async def test_the_shared_key_only_reads_once_access_is_set_up(client, db, auth_headers):
     path = f"{A}/plans/pro"
     body = {"name": "Pro", "limits": {}, **WHY}
     assert (await client.put(path, json=body, headers=KEY)).status_code == 204
@@ -141,12 +171,17 @@ async def test_every_admin_route_is_closed_to_strangers(client):
     assert seen > 25
 
 
-async def test_the_last_operator_cannot_be_removed(client, db):
-    h = await _admin(db, "operate")
-    me = (await db.scalars(select(AdminUser.user_id))).one()
-    assert (await client.post(f"{A}/admins/{me}/remove", json=WHY, headers=h)).status_code == 409
+async def test_the_last_operator_keeps_their_role(client, db):
+    h = await _admin(db, "operate", "me@example.com")
+    settings.admin_emails = "me@example.com"
     demote = {"name": "x", "role": "view", **WHY}
-    assert (await client.put(f"{A}/admins/{me}", json=demote, headers=h)).status_code == 409
+    assert (await client.put(f"{A}/admins/me@example.com", json=demote, headers=h)).status_code == 409
+    settings.admin_emails = "me@example.com, you@example.com"
+    assert (await client.put(f"{A}/admins/me@example.com", json=demote, headers=h)).status_code == 204
+    names = [(a["email"], a["role"]) for a in (await client.get(f"{A}/admins", headers=KEY)).json()]
+    assert names == [("me@example.com", "view"), ("you@example.com", "operate")]
+    you = _access("you@example.com")
+    assert (await client.put(f"{A}/admins/nobody@example.com", json=demote, headers=you)).status_code == 404
 
 
 # ── The audit log ─────────────────────────────────────────────────────────────

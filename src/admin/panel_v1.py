@@ -17,7 +17,7 @@ from src import realtime, operating_settings, supabase_admin
 from src.accounts import service as accounts
 from src.accounts.models import Plan
 from src.admin import docker, host, users
-from src.admin.access import Actor, audit, require
+from src.admin.access import Actor, admin_id, audit, require
 from src.admin.models import AdminAudit, AdminUser
 from src.admin.schemas_v1 import (
     AdminOut,
@@ -44,6 +44,7 @@ from src.admin.schemas_v1 import (
     WhoAmI,
 )
 from src.auth.models import Profile
+from src.config import settings
 from src.database import get_db
 from src.dependencies import get_redis
 from src.tracing import service as tracing
@@ -317,39 +318,34 @@ async def docker_overview():
 
 @router.get("/admins", response_model=list[AdminOut], dependencies=[Depends(require("view"))])
 async def list_admins(db: Db):
-    return [AdminOut.model_validate(a) for a in (await db.scalars(select(AdminUser).order_by(AdminUser.name))).all()]
+    """Everyone in ADMIN_EMAILS, with the role they have."""
+    return [await _admin_out(db, email) for email in sorted(settings.admin_email_list)]
 
 
-@router.put("/admins/{user_id}", status_code=204)
-async def put_admin(user_id: uuid.UUID, body: AdminUpsert, db: Db, actor: Actor = Depends(require("operate"))):
-    row = await db.get(AdminUser, user_id)
-    if row and row.role == "operate" and body.role != "operate":
-        await _keep_one_operator(db)
-    before = {"role": row.role, "name": row.name} if row else None
+async def _admin_out(db: AsyncSession, email: str) -> AdminOut:
+    row = await db.get(AdminUser, admin_id(email))
+    if row is None:
+        return AdminOut(email=email, name=email, role="operate", created_at=None)
+    return AdminOut(email=email, name=row.name, role=row.role, created_at=row.created_at)
+
+
+@router.put("/admins/{email}", status_code=204)
+async def put_admin(email: str, body: AdminUpsert, db: Db, actor: Actor = Depends(require("operate"))):
+    email = email.strip().lower()
+    if email not in settings.admin_email_list:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not in ADMIN_EMAILS")
+    now = await _admin_out(db, email)
+    if now.role == "operate" and body.role != "operate":
+        others = [e for e in settings.admin_email_list if e != email]
+        if not [a for a in [await _admin_out(db, e) for e in others] if a.role == "operate"]:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Name another operator first")
+    row = await db.get(AdminUser, admin_id(email))
     if row:
         row.role, row.name = body.role, body.name
     else:
-        db.add(AdminUser(user_id=user_id, role=body.role, name=body.name, created_at=int(time.time() * 1000)))
-    audit(db, actor, "admin.grant", str(user_id), body.reason, before, {"role": body.role, "name": body.name})
+        db.add(AdminUser(user_id=admin_id(email), role=body.role, name=body.name, created_at=int(time.time() * 1000)))
+    audit(db, actor, "admin.grant", email, body.reason, {"role": now.role, "name": now.name}, {"role": body.role, "name": body.name})
     await db.commit()
-
-
-@router.post("/admins/{user_id}/remove", status_code=204)
-async def remove_admin(user_id: uuid.UUID, body: ReasonRequest, db: Db, actor: Actor = Depends(require("operate"))):
-    row = await db.get(AdminUser, user_id)
-    if row is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not an admin")
-    if row.role == "operate":
-        await _keep_one_operator(db)
-    audit(db, actor, "admin.remove", str(user_id), body.reason, {"role": row.role, "name": row.name}, None)
-    await db.delete(row)
-    await db.commit()
-
-
-async def _keep_one_operator(db: AsyncSession) -> None:
-    operators = (await db.scalars(select(AdminUser.user_id).where(AdminUser.role == "operate").with_for_update())).all()
-    if len(operators) <= 1:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Name another operator first")
 
 
 @router.get("/audit", response_model=AuditPage, dependencies=[Depends(require("view"))])

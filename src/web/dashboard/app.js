@@ -1,11 +1,10 @@
 // The frame around every screen: sign-in, navigation and which screen is open.
 
-import { get, session, signOut } from "./api.js";
+import { get, signOut } from "./api.js";
 import { actionLog, trace } from "./log.js";
 import { admins, audit, email, plans, settings } from "./manage.js";
 import { notices, writeNotice } from "./notices.js";
 import { docker, overview } from "./server.js";
-import { notAdmin, resume, signIn } from "./signin.js";
 import { button, h, head } from "./ui.js";
 import { user, users } from "./users.js";
 
@@ -25,8 +24,6 @@ const SCREENS = {
 const DETAIL = { users: user, notices: writeNotice, log: trace };
 
 const RANK = { view: 1, support: 2, operate: 3 };
-// Refusals that only a new sign-in can clear. One lasts 12 hours.
-const AGAIN = ["email_not_allowed", "google_required", "sign_in_expired"];
 let me = null;
 let timer = null;
 let turn = 0;
@@ -51,8 +48,6 @@ async function open({ quiet = false } = {}) {
     content = id ? await DETAIL[name](context(), decodeURIComponent(id)) : await list(context());
   } catch (error) {
     if (mine !== turn) return;
-    if (!session()) return start();
-    if (AGAIN.includes(error.code)) return signInAgain(error);
     content = [head(title), h("p", { className: "note error", role: "alert" }, error.message), h("p", { className: "more" }, button("Try again", () => open()))];
   }
   if (mine !== turn) return; // another screen was opened meanwhile
@@ -66,26 +61,16 @@ function refresh() {
   else open({ quiet: true });
 }
 
-async function signInAgain(error) {
-  turn += 1; // drop whatever is still loading
-  await signOut();
-  signIn(start, error.message);
-}
-
 async function start() {
   clearTimeout(timer);
   turn += 1;
-  if (!session()) return (await resume(start)) || signIn(start);
   try {
     me = await get("/admin/me");
   } catch (error) {
-    if (!session()) return signIn(start);
-    if (error.code === "not_an_admin") return notAdmin(start);
-    if (AGAIN.includes(error.code)) return signInAgain(error);
     document.body.replaceChildren(h("div", { className: "signin" },
+      h("h1", {}, "Orange Copy Paste admin"),
       h("p", { className: "note error", role: "alert" }, error.message),
-      h("div", { className: "actions more" },
-        button("Try again", start), button("Sign out", async () => { await signOut(); start(); }))));
+      h("div", { className: "actions more" }, button("Try again", start), button("Sign out", signOut))));
     return;
   }
   document.body.replaceChildren(h("div", { className: "frame" },
@@ -94,7 +79,7 @@ async function start() {
       Object.entries(SCREENS).map(([path, [title]]) => h("a", { href: `#/${path}` }, title)),
       h("div", { className: "who small" },
         h("div", {}, me.name, h("span", { className: "muted" }, ` (${me.role})`)),
-        button("Sign out", async () => { await signOut(); start(); }))),
+        button("Sign out", signOut))),
     h("main", {})));
   await open();
 }

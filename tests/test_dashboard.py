@@ -22,13 +22,12 @@ def _key(monkeypatch):
 
 
 async def test_the_page_runs_no_inline_script(client, monkeypatch):
-    monkeypatch.setattr(settings, "supabase_url", "https://project.supabase.co/")
     for path in ("", "app.js", "dashboard.css"):
         r = await client.get(f"/internal/dashboard/{path}")
         assert r.status_code == 200, path
         policy = r.headers["Content-Security-Policy"]
         assert "script-src 'self';" in policy and "unsafe" not in policy
-        assert "connect-src 'self' https://project.supabase.co;" in policy
+        assert "connect-src 'self';" in policy
     assert (await client.get("/internal/dashboard/../router.py")).status_code == 404
 
 

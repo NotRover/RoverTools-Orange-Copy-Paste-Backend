@@ -74,7 +74,7 @@ class _Dashboard(StaticFiles):
         response = await super().get_response(path, scope)
         response.headers["Content-Security-Policy"] = (
             "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-            f"connect-src 'self' {settings.supabase_url.rstrip('/')}; "
+            "connect-src 'self'; "
             "form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
         )
         response.headers["Cache-Control"] = "no-cache"  # a deploy must not leave half of an old page

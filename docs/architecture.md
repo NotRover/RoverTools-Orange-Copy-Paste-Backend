@@ -134,7 +134,7 @@ src/
 │   ├── access.py               # Who gets in, with which role
 │   ├── panel_v1.py             # Routes for users, plans, settings, traces, admins, audit
 │   ├── users.py                # What an admin can do to an account
-│   ├── grant.py                # Command that makes the first admin
+│   ├── cloudflare.py           # Checks the Cloudflare Access login
 │   ├── host.py                 # CPU, memory, disk and load, with 24 hours of history
 │   ├── docker.py               # Containers and images, read-only
 │   ├── router_v1.py            # Stats, email, announcements
@@ -322,9 +322,9 @@ silently ignored.
   for installs whose compiled-in `redirect_to` still names this host, and can be
   dropped once those have aged out.
 - `/internal/dashboard/` - the admin dashboard, plain files in `src/web/dashboard/` with no
-  build step. It holds no data and no secret. It signs in with Google,
-  then calls the admin API as that person. Its CSP allows its own files, this server
-  and the Supabase project, and no inline script.
+  build step. It holds no data and no secret, and has no sign-in of its own: Cloudflare
+  Access signs the person in and adds its token to every call. Its CSP allows its own
+  files and this server, and no inline script.
 
 Four decisions worth keeping about the pages for users:
 
@@ -1387,8 +1387,7 @@ view     GET  /admin/settings     operate  PUT /admin/settings/{key}   { value, 
 view     GET  /admin/actions                    the action log, filtered
 view     GET  /admin/traces/{trace_id}          one action and every device it reached
 view     GET  /admin/health/sync?hours=24       save-to-delivery times, refusals by reason
-view     GET  /admin/admins       operate  PUT /admin/admins/{user_id}
-operate  POST /admin/admins/{user_id}/remove    { reason }
+view     GET  /admin/admins       operate  PUT /admin/admins/{email}   { name, role, reason }
 view     GET  /admin/audit?target=
 view     GET  /stats
 view     GET  /admin/server                     CPU, memory, disk, load, last 24 hours
@@ -1398,13 +1397,16 @@ view     GET  /admin/announcements              the last 100 sent  (section 16)
 operate  POST /admin/announcements              DELETE /admin/announcements/{id}
 ```
 
-**Who gets in.** A named admin sends a Supabase access token. It must come from a Google
-sign-in (`403 google_required`) in the last 12 hours (`403 sign_in_expired`), for an email in
-`ADMIN_EMAILS` (`403 email_not_allowed`), and the account must be in `admin_users`
-(`403 not_an_admin`). An empty `ADMIN_EMAILS` lets no named admin in. The shared
-`X-Admin-Key` still works for scripts. Once a named admin exists the key can only read.
-Every change, and every look at one account or trace, is written to `admin_audit` with the
-admin's name. How to make the first admin: `docs/DEPLOY.md`.
+**Who gets in.** An admin's request carries the `Cf-Access-Jwt-Assertion` header that
+Cloudflare Access adds. It must be RS256-signed by a key from
+`https://<CLOUDFLARE_ACCESS_TEAM>.cloudflareaccess.com/cdn-cgi/access/certs`, with that issuer,
+`CLOUDFLARE_ACCESS_AUD` in `aud`, and not expired (`403 access_required`); the email in it
+must be in `ADMIN_EMAILS` (`403 email_not_allowed`). Without both settings every such request
+gets `503 access_not_set_up`. Everyone in `ADMIN_EMAILS` has role `operate` unless
+`admin_users` holds a smaller one, keyed by a UUIDv5 of the email. The last `operate` admin
+cannot be demoted (`409`). The shared `X-Admin-Key` still works for scripts, and can only
+read once Access is set up. Every change, and every look at one account or trace, is written
+to `admin_audit` with the admin's name. Setting it up: `docs/DEPLOY.md` section 12.
 
 **Deleting an account** closes it at once and erases it after `account_delete_days`, so a
 mistake can be undone. The hourly job then deletes the Supabase user, the rows and the

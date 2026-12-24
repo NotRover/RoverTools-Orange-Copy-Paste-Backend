@@ -2,13 +2,11 @@
 
 Two ways in:
 
-- **A named admin**: a Google sign-in through Supabase, with an email in `ADMIN_EMAILS`,
-  whose id is in `admin_users`. This is what the dashboard uses. A password sign-in to the
-  same account is refused, so there is no password to guess. A sign-in counts for
-  `ADMIN_SESSION_SECONDS`, however often the token is refreshed, so a stolen session ends
-  by itself.
-- **The shared `X-Admin-Key`**: for machines such as the metrics reader. It names
-  nobody, so once one named admin exists it can only read.
+- **An admin**: someone Cloudflare Access signed in, with an email in `ADMIN_EMAILS`. This
+  is how the dashboard gets in (`cloudflare.py` checks the token). Everyone on that list
+  may do everything, unless the Admins screen gives them a smaller role.
+- **The shared `X-Admin-Key`**: for scripts on the box. It names nobody, so once Cloudflare
+  Access is set up it can only read.
 
 Roles add up: `view` reads, `support` also helps one account, `operate` also changes
 plans, settings and other admins, and deletes.
@@ -26,11 +24,10 @@ from fastapi import Depends, Header, HTTPException, Request, status
 from limits import parse
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.admin.models import AdminAudit, AdminUser
-from src.auth.tokens import verify_supabase_token
+from src.admin import cloudflare
 from src.config import settings
 from src.database import get_db
 from src.dependencies import get_redis
@@ -44,7 +41,6 @@ _RANK: dict[str, int] = {"view": 1, "support": 2, "operate": 3}
 ADMIN_RATE_LIMIT = "60/minute"
 ADMIN_MAX_FAILURES = 10
 ADMIN_FAILURE_WINDOW_SECONDS = 15 * 60
-ADMIN_SESSION_SECONDS = 12 * 3600
 _admin_limit = parse(ADMIN_RATE_LIMIT)
 
 
@@ -53,6 +49,12 @@ class Actor:
     name: str
     role: str
     id: uuid.UUID | None = None
+
+
+def admin_id(email: str) -> uuid.UUID:
+    """An admin's row in `admin_users`, which keeps their name and role. Made from the
+    email, so nobody has to look an id up."""
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"admin:{email.strip().lower()}")
 
 
 def _failure_key(ip: str) -> str:
@@ -71,9 +73,7 @@ async def _refuse(redis: Redis, key: str, detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
 
-async def _identify(
-    request: Request, x_admin_key: str | None, authorization: str | None, db: AsyncSession, redis: Redis
-) -> Actor:
+async def _identify(request: Request, x_admin_key: str | None, db: AsyncSession, redis: Redis) -> Actor:
     if limiter.enabled and not limiter.limiter.hit(_admin_limit, "admin", client_ip(request)):
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Rate limit exceeded")
     key = _failure_key(client_ip(request))
@@ -84,24 +84,16 @@ async def _identify(
     if failures >= ADMIN_MAX_FAILURES:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many failed attempts")
 
-    if authorization and authorization.lower().startswith("bearer "):
-        claims = await verify_supabase_token(authorization[7:])
-        # Supabase signs how the session began into the token, and a refresh keeps it.
-        methods = {m["method"]: m.get("timestamp", 0) for m in claims.get("amr") or []}
-        if "oauth" not in methods:
-            raise await _refuse(redis, key, "google_required")
-        if str(claims.get("email", "")).lower() not in settings.admin_email_list:
+    assertion = request.headers.get("cf-access-jwt-assertion")
+    if assertion:
+        email = await cloudflare.verified_email(assertion)
+        if email is None:
+            raise await _refuse(redis, key, "access_required")
+        if email not in settings.admin_email_list:
             raise await _refuse(redis, key, "email_not_allowed")
-        admin = None
-        try:
-            admin = await db.get(AdminUser, uuid.UUID(str(claims.get("sub"))))
-        except ValueError:
-            pass
-        if admin is None:
-            raise await _refuse(redis, key, "not_an_admin")
-        if methods["oauth"] < time.time() - ADMIN_SESSION_SECONDS:
-            raise await _refuse(redis, key, "sign_in_expired")
-        return Actor(admin.name, admin.role, admin.user_id)
+        uid = admin_id(email)
+        row = await db.get(AdminUser, uid)
+        return Actor(row.name if row else email, row.role if row else "operate", uid)
 
     if not settings.admin_api_key:
         raise HTTPException(
@@ -112,8 +104,7 @@ async def _identify(
     # a guess was right.
     if x_admin_key is None or not hmac.compare_digest(x_admin_key.encode(), settings.admin_api_key.encode()):
         raise await _refuse(redis, key, "Invalid admin key")
-    named = await db.scalar(select(AdminUser.user_id).limit(1))
-    return Actor("shared key", "operate" if named is None else "view")
+    return Actor("shared key", "view" if cloudflare.set_up() else "operate")
 
 
 def require(role: Role, audit_as: str | None = None) -> Callable[..., Coroutine[Any, Any, Actor]]:
@@ -123,11 +114,10 @@ def require(role: Role, audit_as: str | None = None) -> Callable[..., Coroutine[
     async def dependency(
         request: Request,
         x_admin_key: Annotated[str | None, Header(alias="X-Admin-Key")] = None,
-        authorization: Annotated[str | None, Header()] = None,
         db: AsyncSession = Depends(get_db),
         redis: Redis = Depends(get_redis),
     ) -> Actor:
-        actor = await _identify(request, x_admin_key, authorization, db, redis)
+        actor = await _identify(request, x_admin_key, db, redis)
         if _RANK[actor.role] < _RANK[role]:
             detail = "named_admin_required" if actor.id is None else "role_too_low"
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)

@@ -104,30 +104,20 @@ const ROLES = [
 export async function admins({ can, reload }) {
   const list = await get("/admin/admins");
   const edit = (a) => () => ask({
-    title: a ? `Change ${a.name}` : "Add an admin", confirm: a ? "Change admin" : "Add admin",
-    about: a ? [] : "First add their Google email to ADMIN_EMAILS in .env on the server. Then they sign in here once, and that screen shows their account id.",
+    title: `Change ${a.email}`, confirm: "Change admin",
     fields: [
-      !a && { name: "id", label: "Account id", pattern: "[0-9a-fA-F\\-]{36}", title: "A full id, 36 characters", autocomplete: "off" },
-      { name: "name", label: "Name", value: a?.name, maxLength: 128 },
-      { name: "role", label: "Role", value: a?.role ?? "view", options: ROLES },
-    ].filter(Boolean),
-    save: then(reload, ({ id, ...v }) => {
-      if (!a && list.some((other) => other.user_id === id.toLowerCase())) throw new Error("They are already an admin.");
-      return api("PUT", `/admin/admins/${a?.user_id ?? id}`, v);
-    }),
+      { name: "name", label: "Name", value: a.name, maxLength: 128 },
+      { name: "role", label: "Role", value: a.role, options: ROLES },
+    ],
+    save: then(reload, (v) => api("PUT", `/admin/admins/${encodeURIComponent(a.email)}`, v)),
   });
   return [
-    head("Admins", can("operate") && button("Add an admin", edit(null), "main")),
-    table(["Name", "Role", "Account id", "Since", ""], list.map((a) => [
-      a.name, a.role, h("code", {}, a.user_id), when(a.created_at),
-      h("div", { className: "actions" }, can("operate") && [
-        button("Change", edit(a)),
-        button("Remove", () => ask({
-          title: `Remove ${a.name}`, about: "They lose access to this dashboard now.", confirm: "Remove admin", danger: true,
-          save: then(reload, (v) => api("POST", `/admin/admins/${a.user_id}/remove`, v)),
-        }), "danger"),
-      ]),
-    ]), "There are no named admins."),
+    head("Admins"),
+    h("p", { className: "muted" }, "Everyone in ADMIN_EMAILS on the server, who can also get past Cloudflare Access. To add or remove someone, change both. Each person can do everything unless you give them a smaller role here."),
+    table(["Name", "Email", "Role", "Role set", ""], list.map((a) => [
+      a.name, a.email, a.role, a.created_at ? when(a.created_at) : "default",
+      h("div", { className: "actions" }, can("operate") && button("Change", edit(a))),
+    ]), "ADMIN_EMAILS is empty."),
   ];
 }
 

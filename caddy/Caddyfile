@@ -45,8 +45,8 @@ orangecp-api.notrover.dev, api.orangecp.rovertools.ctx.cl {
 
 # The admin dashboard, for the Cloudflare tunnel only. This port is not published, so the
 # one way in from the internet is Cloudflare Access, which asks who you are before a
-# request gets here (docs/DEPLOY.md section 12). The API then checks for itself: a Google
-# sign-in for an allowed email (src/admin/access.py).
+# request gets here (docs/DEPLOY.md section 12). The API then checks Access's signed token
+# and the email in it for itself (src/admin/cloudflare.py).
 #
 # The hostname is set in Cloudflare and not here. Cloudflare does the TLS.
 http://:8081 {

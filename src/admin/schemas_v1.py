@@ -186,12 +186,11 @@ class SettingRequest(ReasonRequest):
 
 
 class AdminOut(BaseModel):
-    user_id: uuid.UUID
+    email: str
     name: str
     role: str
-    created_at: int
-
-    model_config = {"from_attributes": True}
+    # When the role was last set on the Admins screen. Null still has the default, operate.
+    created_at: int | None
 
 
 class AdminUpsert(ReasonRequest):
