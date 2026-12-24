@@ -10,7 +10,7 @@ from pathlib import Path
 
 from src import operating_settings
 from src.accounts import service as accounts
-from src.spaces.models import Space, SpaceMembership
+from src.groups.models import Group, GroupMembership
 from tests.conftest import make_token
 
 RECORDED = json.loads((Path(__file__).parent / "app_requests.json").read_text())
@@ -29,22 +29,22 @@ async def test_the_apps_requests_are_answered_as_it_expects(client, db, monkeypa
         r = await client.post(f"{P}/auth/devices", json={"platform": "windows"}, headers=headers[name])
         headers[name]["X-Device-Id"] = r.json()["device_id"]
 
-    space = RECORDED["space"]
-    sid = uuid.UUID(space["id"])
-    db.add(Space(id=sid, owner_id=ids["owner"], name="s", invite_code="SPACE123", created_at=0,
-                 members_can_approve=space["members_can_approve"]))
+    group = RECORDED["group"]
+    sid = uuid.UUID(group["id"])
+    db.add(Group(id=sid, owner_id=ids["owner"], name="s", invite_code="GROUP123", created_at=0,
+                 members_can_approve=group["members_can_approve"]))
     await db.flush()
-    for name in ("owner", *space["members"]):
+    for name in ("owner", *group["members"]):
         role = "owner" if name == "owner" else "member"
-        db.add(SpaceMembership(space_id=sid, user_id=ids[name], role=role, joined_at=0))
+        db.add(GroupMembership(group_id=sid, user_id=ids[name], role=role, joined_at=0))
     await db.commit()
 
     for step in RECORDED["steps"]:
         who, path, body = headers[step["by"]], step["path"], step["body"]
-        if path == "/spaces/join":
-            body = {"invite_code": "SPACE123"}
+        if path == "/groups/join":
+            body = {"invite_code": "GROUP123"}
         if "{request}" in path:
-            asked = (await client.get(f"{P}/spaces/{sid}/join-requests", headers=who)).json()
+            asked = (await client.get(f"{P}/groups/{sid}/join-requests", headers=who)).json()
             path = path.replace("{request}", asked[0]["id"])
         r = await client.request(step["method"], P + path, json=body, headers=who)
         got = {"status": r.status_code}

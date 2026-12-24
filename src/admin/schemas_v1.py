@@ -138,7 +138,7 @@ class PlanRequest(ReasonRequest):
 
 
 class DeletionPreview(BaseModel):
-    spaces_closed: int
+    groups_closed: int
     members_affected: int
     items: int
 

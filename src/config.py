@@ -55,7 +55,7 @@ class Settings(BaseSettings):
     sql_echo: bool = False
     app_cors_origins: str = "tauri://localhost,http://localhost:1420"
     # Origin the human-facing pages are reached at, and the base of every link
-    # this service puts in front of a person (space invites, the password-reset
+    # this service puts in front of a person (group invites, the password-reset
     # redirect). Single source, so pointing a domain at the deployment is an env
     # change rather than a code change. No trailing slash.
     public_base_url: str = "https://orangecp-api.notrover.dev"

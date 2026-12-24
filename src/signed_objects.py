@@ -128,7 +128,7 @@ def _signed(raw: bytes, signer: Identity) -> bytes:
 
 @dataclass(frozen=True)
 class MemberList:
-    space_id: uuid.UUID
+    group_id: uuid.UUID
     key_number: int
     revision: int
     members_can_approve: bool
@@ -166,7 +166,7 @@ def member_list(text: str, signer: Identity | None) -> MemberList:
     if raw[78] not in (1, 2):
         raise BadObject("unknown approval setting")
     return MemberList(
-        space_id=_uuid(raw, 50), key_number=_int(raw, 66, 4), revision=_int(raw, 70, 8),
+        group_id=_uuid(raw, 50), key_number=_int(raw, 66, 4), revision=_int(raw, 70, 8),
         members_can_approve=raw[78] == 2, share_history=_bool(raw, 79), key_commitment=raw[80:112],
         previous=raw[112:144], members=members, owner=owner, hash=_hash("hash/member-list", raw[:-64]),
     )
@@ -178,8 +178,8 @@ def check_follows(new: MemberList, old: MemberList | None) -> None:
         if new.revision != 1 or new.key_number != 1 or new.previous != bytes(32):
             raise BadObject("a first list starts at 1")
         return
-    if new.space_id != old.space_id or new.owner != old.owner:
-        raise BadObject("another space or owner")
+    if new.group_id != old.group_id or new.owner != old.owner:
+        raise BadObject("another group or owner")
     if new.revision != old.revision + 1 or new.previous != old.hash:
         raise BadObject("does not follow the current list")
     if new.key_number == old.key_number:
@@ -193,7 +193,7 @@ def check_follows(new: MemberList, old: MemberList | None) -> None:
 
 @dataclass(frozen=True)
 class Approval:
-    space_id: uuid.UUID
+    group_id: uuid.UUID
     key_number: int
     revision: int
     user_id: uuid.UUID
@@ -207,7 +207,7 @@ def approval(text: str, signer: Identity) -> Approval:
 
 @dataclass(frozen=True)
 class RingWrap:
-    space_id: uuid.UUID
+    group_id: uuid.UUID
     key_number: int
     recipient: uuid.UUID
     recipient_code: bytes
@@ -267,7 +267,7 @@ def metadata_hash(ciphertext: bytes) -> bytes:
 
 @dataclass(frozen=True)
 class Share:
-    space_id: uuid.UUID
+    group_id: uuid.UUID
     key_number: int
     item_id: uuid.UUID
     entry_type: str
@@ -283,7 +283,7 @@ def share(text: str, signer: Identity) -> Share:
 
 @dataclass(frozen=True)
 class Removal:
-    space_id: uuid.UUID
+    group_id: uuid.UUID
     author: uuid.UUID
     author_code: bytes
     item_id: uuid.UUID
@@ -315,7 +315,7 @@ def settings(text: str, user_id: uuid.UUID) -> int:
 
 @dataclass(frozen=True)
 class Comment:
-    space_id: uuid.UUID
+    group_id: uuid.UUID
     key_number: int
     id: uuid.UUID
     item_id: uuid.UUID

@@ -1,6 +1,6 @@
 """What a request is allowed to do when Redis will not answer.
 
-The symptom this covers: `GET /api/v1/spaces` returning 500 on
+The symptom this covers: `GET /api/v1/groups` returning 500 on
 `redis.exceptions.ConnectionError`. Every field on that response comes from
 Postgres except one presence hint, so a presence store that is down must not
 cost the caller the list.
@@ -85,12 +85,12 @@ def test_the_listener_client_has_no_read_timeout():
 
 
 def test_a_presence_snapshot_reports_offline_rather_than_failing():
-    """The single change that stops the spaces list 500ing."""
+    """The single change that stops the groups list 500ing."""
     assert asyncio.run(rt.presence_for_users(_DeadRedis(), ["u", "v"])) == set()
 
 
 def test_a_presence_snapshot_is_two_round_trips_whatever_the_member_count():
-    """The per-member form multiplied the read timeout by the size of the space.
+    """The per-member form multiplied the read timeout by the size of the group.
 
     Counted against fakeredis rather than asserted in prose, because the pipeline
     is the whole point: one member with three devices and one with none must
@@ -150,7 +150,7 @@ def test_a_heartbeat_restores_presence_that_was_lost():
 
     So any loss of the presence key was permanent for the life of the socket -
     the device kept checking in, every check was a no-op, and it read as offline
-    to `GET /auth/devices` and to every member of its spaces until the app was
+    to `GET /auth/devices` and to every member of its groups until the app was
     restarted. Keys are lost in ordinary operation: the instance runs an LRU
     eviction policy, a restart drops everything, and a link that misses pongs for
     longer than the TTL lets the key lapse on its own.
@@ -248,18 +248,18 @@ def test_one_stalled_socket_does_not_hold_up_the_others():
     async def scenario() -> tuple[list[str], list[str], bool]:
         stalled = _Socket(hangs=True)
         healthy = _Socket()
-        rt._channels["space:s"] = {(stalled, "d-stalled"), (healthy, "d-healthy")}  # type: ignore[arg-type]
+        rt._channels["group:s"] = {(stalled, "d-stalled"), (healthy, "d-healthy")}  # type: ignore[arg-type]
         try:
             original, rt.SEND_TIMEOUT = rt.SEND_TIMEOUT, 0.05
             try:
-                await rt._broadcast_local("space:s", "payload")
+                await rt._broadcast_local("group:s", "payload")
                 assert not stalled.closed, "queueing must not wait for the stalled socket"
                 await asyncio.sleep(0.15)
             finally:
                 rt.SEND_TIMEOUT = original
             return healthy.received, stalled.received, stalled.closed
         finally:
-            rt._channels.pop("space:s", None)
+            rt._channels.pop("group:s", None)
             rt._ws_channels.pop(stalled, None)  # type: ignore[arg-type]
             rt._ws_channels.pop(healthy, None)  # type: ignore[arg-type]
 
@@ -305,8 +305,8 @@ def test_a_socket_moves_between_channels_in_one_step():
     async def scenario():
         ws = _Socket()
         try:
-            await rt._register(ws, "d1", ["user:u", "space:old"])  # type: ignore[arg-type]
-            await rt._rebind(ws, ["user:u", "space:new"], next(rt._readings))  # type: ignore[arg-type]
+            await rt._register(ws, "d1", ["user:u", "group:old"])  # type: ignore[arg-type]
+            await rt._rebind(ws, ["user:u", "group:new"], next(rt._readings))  # type: ignore[arg-type]
             return (
                 set(rt._ws_channels.get(ws, set())),  # type: ignore[arg-type]
                 {ch for ch, members in rt._channels.items() if (ws, "d1") in members},
@@ -315,7 +315,7 @@ def test_a_socket_moves_between_channels_in_one_step():
             await rt._unregister(ws)  # type: ignore[arg-type]
 
     bound, indexed = asyncio.run(scenario())
-    assert bound == {"user:u", "space:new"}
+    assert bound == {"user:u", "group:new"}
     assert indexed == bound, "the forward index and the per-socket set disagree"
 
 
@@ -328,8 +328,8 @@ def test_a_socket_that_left_is_not_resurrected_by_a_rebind():
         ws = _Socket()
         await rt._register(ws, "d1", ["user:u"])  # type: ignore[arg-type]
         await rt._unregister(ws)  # type: ignore[arg-type]
-        await rt._rebind(ws, ["user:u", "space:new"], next(rt._readings))  # type: ignore[arg-type]
-        return ws in rt._ws_channels, "space:new" in rt._channels  # type: ignore[operator]
+        await rt._rebind(ws, ["user:u", "group:new"], next(rt._readings))  # type: ignore[arg-type]
+        return ws in rt._ws_channels, "group:new" in rt._channels  # type: ignore[operator]
 
     still_bound, channel_recreated = asyncio.run(scenario())
     assert not still_bound
@@ -337,7 +337,7 @@ def test_a_socket_that_left_is_not_resurrected_by_a_rebind():
 
 
 def test_membership_re_resolves_every_local_socket_of_that_user():
-    """The hardening. A space created or joined under an open socket is a
+    """The hardening. A group created or joined under an open socket is a
     channel that socket is not on, and everything published to it - entries,
     comments, withdrawals, presence, the next membership change - goes to an
     audience the user is missing from. The client is asked to send
@@ -350,7 +350,7 @@ def test_membership_re_resolves_every_local_socket_of_that_user():
         resolved = rt._resolve_channels
 
         async def fake_resolve(user_id: str) -> list[str]:
-            return [f"user:{user_id}", rt.BROADCAST_CHANNEL, "space:fresh"]
+            return [f"user:{user_id}", rt.BROADCAST_CHANNEL, "group:fresh"]
 
         rt._resolve_channels = fake_resolve  # type: ignore[assignment]
         try:
@@ -369,19 +369,19 @@ def test_membership_re_resolves_every_local_socket_of_that_user():
                 await rt._unregister(sock)  # type: ignore[arg-type]
 
     phone_on, laptop_on, stranger_on = asyncio.run(scenario())
-    assert "space:fresh" in phone_on
-    assert "space:fresh" in laptop_on, "a user's other devices are on the same spaces"
+    assert "group:fresh" in phone_on
+    assert "group:fresh" in laptop_on, "a user's other devices are on the same groups"
     assert stranger_on == {"user:other", rt.BROADCAST_CHANNEL}, "somebody else must not move"
 
 
-def test_an_older_reading_of_the_spaces_does_not_undo_a_newer_one():
-    """Joining two spaces at once reads the user's spaces twice. When the first reading
-    finishes last, it must not take the second space's live updates away again."""
+def test_an_older_reading_of_the_groups_does_not_undo_a_newer_one():
+    """Joining two groups at once reads the user's groups twice. When the first reading
+    finishes last, it must not take the second group's live updates away again."""
 
     async def scenario() -> set[str]:
         ws = _Socket()
         resolved = rt._resolve_channels
-        answers = [(0.05, ["user:u", "space:one"]), (0.0, ["user:u", "space:one", "space:two"])]
+        answers = [(0.05, ["user:u", "group:one"]), (0.0, ["user:u", "group:one", "group:two"])]
 
         async def fake_resolve(user_id: str) -> list[str]:
             wait, channels = answers.pop(0)
@@ -397,7 +397,7 @@ def test_an_older_reading_of_the_spaces_does_not_undo_a_newer_one():
             rt._resolve_channels = resolved  # type: ignore[assignment]
             await rt._unregister(ws)  # type: ignore[arg-type]
 
-    assert "space:two" in asyncio.run(scenario())
+    assert "group:two" in asyncio.run(scenario())
 
 
 def test_a_replica_holding_no_socket_for_that_user_does_no_work():
@@ -425,18 +425,18 @@ def test_a_replica_holding_no_socket_for_that_user_does_no_work():
 
 
 def test_a_departing_socket_reports_the_channels_it_ended_up_on():
-    """Teardown announces the user offline to their spaces. Since the server
+    """Teardown announces the user offline to their groups. Since the server
     can move a socket mid-connection, the set resolved at connect is not the
-    one to announce to - a space joined since would never hear it."""
+    one to announce to - a group joined since would never hear it."""
 
     async def scenario() -> list[str]:
         ws = _Socket()
-        await rt._register(ws, "d1", ["user:u", "space:old"])  # type: ignore[arg-type]
-        await rt._rebind(ws, ["user:u", "space:old", "space:joined-since"], next(rt._readings))  # type: ignore[arg-type]
+        await rt._register(ws, "d1", ["user:u", "group:old"])  # type: ignore[arg-type]
+        await rt._rebind(ws, ["user:u", "group:old", "group:joined-since"], next(rt._readings))  # type: ignore[arg-type]
         return await rt._unregister(ws)  # type: ignore[arg-type]
 
     left = asyncio.run(scenario())
-    assert rt._space_channels(left) == ["space:joined-since", "space:old"]
+    assert rt._group_channels(left) == ["group:joined-since", "group:old"]
 
 
 def test_the_request_pool_is_bounded():

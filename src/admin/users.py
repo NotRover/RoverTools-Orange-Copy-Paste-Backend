@@ -31,7 +31,7 @@ from src.admin.schemas_v1 import (
 from src.auth.models import Device, Profile
 from src.blobs.models import Blob
 from src.dependencies import forget_device
-from src.spaces.models import Space, SpaceMembership
+from src.groups.models import Group, GroupMembership
 from src.sync.models import SyncEntry
 from src.tracing.models import SyncAction
 from src.tracing.schemas_v1 import ActionOut
@@ -247,12 +247,12 @@ async def set_plan(
 async def deletion_preview(db: AsyncSession, user_id: uuid.UUID) -> DeletionPreview:
     """What closing this account does to other people. Shown before anybody confirms."""
     await _profile(db, user_id)
-    owned = select(Space.id).where(Space.owner_id == user_id)
+    owned = select(Group.id).where(Group.owner_id == user_id)
     return DeletionPreview(
-        spaces_closed=await db.scalar(select(func.count()).select_from(owned.subquery())) or 0,
+        groups_closed=await db.scalar(select(func.count()).select_from(owned.subquery())) or 0,
         members_affected=await db.scalar(
-            select(func.count(func.distinct(SpaceMembership.user_id)))
-            .where(SpaceMembership.space_id.in_(owned), SpaceMembership.user_id != user_id)
+            select(func.count(func.distinct(GroupMembership.user_id)))
+            .where(GroupMembership.group_id.in_(owned), GroupMembership.user_id != user_id)
         ) or 0,
         items=await db.scalar(
             select(func.count()).select_from(SyncEntry)

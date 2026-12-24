@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src import metrics
 from src.auth.models import Device
 from src.database import AsyncSessionLocal
-from src.spaces.models import SpaceMembership
+from src.groups.models import GroupMembership
 from src.tracing.catalogue import log_step
 from src.tracing.models import SyncAction, SyncDelivery
 from src.tracing.schemas_v1 import ActionOut, DeviceOutcome, OthersOut, Receipt, TraceOut
@@ -80,20 +80,20 @@ async def record_receipts(db: AsyncSession, user_id: str, device_id: str, receip
     """Store what this device did with each item. Returns how many were kept.
 
     A receipt counts only for an action the caller could have received: their own, or
-    one shared into a space they are in. Anything else is dropped without saying so,
+    one shared into a group they are in. Anything else is dropped without saying so,
     so the route does not reveal which trace ids exist.
     """
     uid, did = uuid.UUID(user_id), uuid.UUID(device_id)
     wanted = {r.trace_id: r for r in receipts}
     if not wanted:
         return 0
-    mine = select(SpaceMembership.space_id).where(SpaceMembership.user_id == uid)
+    mine = select(GroupMembership.group_id).where(GroupMembership.user_id == uid)
     actions = (
         await db.scalars(
             select(SyncAction).where(
                 SyncAction.trace_id.in_(wanted),
                 SyncAction.result == "accepted",
-                or_(SyncAction.user_id == uid, SyncAction.space_ids.overlap(func.array(mine.scalar_subquery()))),
+                or_(SyncAction.user_id == uid, SyncAction.group_ids.overlap(func.array(mine.scalar_subquery()))),
             )
         )
     ).all()

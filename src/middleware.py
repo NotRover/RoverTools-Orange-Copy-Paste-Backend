@@ -110,7 +110,7 @@ async def _no_receive() -> Message:  # pragma: no cover - defensive
 class RequestLogMiddleware:
     """One log line and one timing per request, under an id the reply also carries.
 
-    Logs the route template (`/spaces/{space_id}`), never the path or the query: a
+    Logs the route template (`/groups/{group_id}`), never the path or the query: a
     path can hold an invite code. The id is always ours, so a client cannot write
     its own text into the log. Outermost, so a refusal by any other middleware is
     counted too.

@@ -17,15 +17,15 @@ from src.announcements.models import Announcement
 from src.auth.models import Device, Profile
 from src.blobs.models import Blob
 from src.user_settings.models import UserSettings
-from src.spaces.models import (
-    Space,
-    SpaceComment,
-    SpaceEntryRemoval,
-    SpaceInvite,
-    SpaceJoinRequest,
-    SpaceMembership,
+from src.groups.models import (
+    Group,
+    GroupComment,
+    GroupEntryRemoval,
+    GroupInvite,
+    GroupJoinRequest,
+    GroupMembership,
 )
-from src.spaces.service import require_rekey
+from src.groups.service import require_rekey
 from src.sync.models import SyncCursor, SyncEntry
 from src.tracing.models import SyncAction, SyncDelivery
 from src.keys.models import AccountKeys
@@ -88,37 +88,37 @@ async def get_stats(db: AsyncSession, redis: Redis) -> StatsResponse:
 async def delete_user(db: AsyncSession, redis: Redis, user_id: uuid.UUID) -> None:
     """Delete everything an account owns here, then its Supabase login.
 
-    Order matters. Entries point at devices and spaces point at their owner, so
+    Order matters. Entries point at devices and groups point at their owner, so
     both go before the profile; deleting the profile first is what used to fail for
     anybody who had ever synced. One transaction, so a failure leaves the account
     whole. Safe to run again: if only the Supabase call failed, the second run finds
     no profile and goes straight to it.
 
-    Spaces the account owns close, because nobody else can manage them. In spaces it
-    only joined, its items go and the owner's app is told to replace the Space Key.
+    Groups the account owns close, because nobody else can manage them. In groups it
+    only joined, its items go and the owner's app is told to replace the Group Key.
     """
     supabase_admin.require_config()  # refuse now, not after the data has gone
-    owned = (await db.scalars(select(Space).where(Space.owner_id == user_id))).all()
+    owned = (await db.scalars(select(Group).where(Group.owner_id == user_id))).all()
     owned_ids = {s.id for s in owned}
     joined = (
         await db.scalars(
-            select(Space)
-            .join(SpaceMembership, SpaceMembership.space_id == Space.id)
-            .where(SpaceMembership.user_id == user_id, Space.owner_id != user_id)
+            select(Group)
+            .join(GroupMembership, GroupMembership.group_id == Group.id)
+            .where(GroupMembership.user_id == user_id, Group.owner_id != user_id)
         )
     ).all()
     # Read now: the rows are gone by the time their members are told.
     audience = (
         await db.execute(
-            select(SpaceMembership.space_id, SpaceMembership.user_id).where(
-                SpaceMembership.space_id.in_(owned_ids), SpaceMembership.user_id != user_id
+            select(GroupMembership.group_id, GroupMembership.user_id).where(
+                GroupMembership.group_id.in_(owned_ids), GroupMembership.user_id != user_id
             )
         )
     ).all()
 
-    await db.execute(delete(SpaceMembership).where(SpaceMembership.user_id == user_id))
-    for space in joined:
-        await require_rekey(db, space)
+    await db.execute(delete(GroupMembership).where(GroupMembership.user_id == user_id))
+    for group in joined:
+        await require_rekey(db, group)
     await db.flush()
 
     # blobs outlive the profile: unconfirming them hands each R2 object to the
@@ -132,17 +132,17 @@ async def delete_user(db: AsyncSession, redis: Redis, user_id: uuid.UUID) -> Non
         delete(AccountOverride).where(AccountOverride.user_id == user_id),
         delete(AccountKeys).where(AccountKeys.user_id == user_id),
         delete(UserSettings).where(UserSettings.user_id == user_id),
-        delete(SpaceComment).where(SpaceComment.author_id == user_id),
-        delete(SpaceEntryRemoval).where(
-            or_(SpaceEntryRemoval.author_id == user_id, SpaceEntryRemoval.space_id.in_(owned_ids))
+        delete(GroupComment).where(GroupComment.author_id == user_id),
+        delete(GroupEntryRemoval).where(
+            or_(GroupEntryRemoval.author_id == user_id, GroupEntryRemoval.group_id.in_(owned_ids))
         ),
-        delete(SpaceJoinRequest).where(SpaceJoinRequest.user_id == user_id),
-        delete(SpaceInvite).where(
-            or_(SpaceInvite.inviter_id == user_id, SpaceInvite.invitee_user_id == user_id)
+        delete(GroupJoinRequest).where(GroupJoinRequest.user_id == user_id),
+        delete(GroupInvite).where(
+            or_(GroupInvite.inviter_id == user_id, GroupInvite.invitee_user_id == user_id)
         ),
         delete(Announcement).where(Announcement.user_id == user_id),
-        # Memberships, invites, requests and comments of these spaces cascade.
-        delete(Space).where(Space.owner_id == user_id),
+        # Memberships, invites, requests and comments of these groups cascade.
+        delete(Group).where(Group.owner_id == user_id),
         delete(Device).where(Device.user_id == user_id),
         delete(Profile).where(Profile.id == user_id),
     ):
@@ -150,11 +150,11 @@ async def delete_user(db: AsyncSession, redis: Redis, user_id: uuid.UUID) -> Non
     await db.commit()
     logger.info(
         "account deleted",
-        extra={"fields": {"user_id": str(user_id), "spaces_closed": len(owned), "spaces_left": len(joined)}},
+        extra={"fields": {"user_id": str(user_id), "groups_closed": len(owned), "groups_left": len(joined)}},
     )
 
-    for space_id, member_id in audience:
-        await realtime.publish_membership_changed_to_user(redis, str(member_id), str(space_id), "deleted")
-    for space in joined:
-        await realtime.publish_space_membership_changed(redis, str(space.id), "left", str(user_id))
+    for group_id, member_id in audience:
+        await realtime.publish_membership_changed_to_user(redis, str(member_id), str(group_id), "deleted")
+    for group in joined:
+        await realtime.publish_group_membership_changed(redis, str(group.id), "left", str(user_id))
     await supabase_admin.delete_user(str(user_id))

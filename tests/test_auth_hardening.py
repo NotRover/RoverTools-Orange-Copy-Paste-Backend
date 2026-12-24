@@ -500,9 +500,9 @@ async def test_revocation_closes_only_that_devices_sockets():
 # ── Per-socket fan-out trimming ───────────────────────────────────────────────
 
 
-def test_sync_entry_fanout_is_trimmed_to_each_sockets_spaces():
+def test_sync_entry_fanout_is_trimmed_to_each_sockets_groups():
     """The socket-side twin of pull's `entry_view`: the author's sockets get the
-    row whole, everyone else sees only the spaces they are in and those wraps."""
+    row whole, everyone else sees only the groups they are in and those wraps."""
     from src import realtime as rt
 
     author, reader = str(uuid.uuid4()), str(uuid.uuid4())
@@ -512,20 +512,20 @@ def test_sync_entry_fanout_is_trimmed_to_each_sockets_spaces():
         "payload": {
             "user_id": author,
             "client_id": str(uuid.uuid4()),
-            "space_ids": [shared, private],
+            "group_ids": [shared, private],
             "wrapped_keys": json.dumps({"personal": "p", shared: "s", private: "q"}),
         },
     }
     author_ws, reader_ws = object(), object()
-    rt._ws_channels[author_ws] = {f"user:{author}", f"space:{shared}", f"space:{private}"}  # type: ignore[index]
-    rt._ws_channels[reader_ws] = {f"user:{reader}", f"space:{shared}"}  # type: ignore[index]
+    rt._ws_channels[author_ws] = {f"user:{author}", f"group:{shared}", f"group:{private}"}  # type: ignore[index]
+    rt._ws_channels[reader_ws] = {f"user:{reader}", f"group:{shared}"}  # type: ignore[index]
     try:
         whole = json.loads(rt._trim_entry_for(author_ws, event))  # type: ignore[arg-type]
-        assert whole["payload"]["space_ids"] == [shared, private]
+        assert whole["payload"]["group_ids"] == [shared, private]
         assert "personal" in json.loads(whole["payload"]["wrapped_keys"])
 
         seen = json.loads(rt._trim_entry_for(reader_ws, event))  # type: ignore[arg-type]
-        assert seen["payload"]["space_ids"] == [shared]
+        assert seen["payload"]["group_ids"] == [shared]
         assert json.loads(seen["payload"]["wrapped_keys"]) == {shared: "s"}
     finally:
         rt._ws_channels.pop(author_ws, None)  # type: ignore[arg-type]

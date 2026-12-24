@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 
 from src.auth.models import Device
 from src.sync.models import SyncEntry
-from tests.test_spaces_invites import clean, create_space, join, make_user
+from tests.test_groups_invites import clean, create_group, join, make_user
 
 
 def _now_ms() -> int:
@@ -243,7 +243,7 @@ async def test_field_caps_and_kinds(client: AsyncClient, auth_headers: dict):
         with_(kind="something-else"),
         with_(wrapped_keys="x" * 8193),
         with_(blob_key="../../etc/passwd"),
-        with_(space_ids=[str(uuid.uuid4()) for _ in range(33)]),
+        with_(group_ids=[str(uuid.uuid4()) for _ in range(33)]),
     ):
         resp = await client.post("/api/v1/sync/push", json={"entries": [body]}, headers=headers)
         assert resp.status_code == 422, body
@@ -573,11 +573,11 @@ async def test_a_tombstone_goes_once_every_device_has_seen_it(client: AsyncClien
     assert await _left(db, "prune-live", "prune-gone") == ["prune-live"]
 
 
-async def test_a_tombstone_in_a_space_waits_for_its_members(client: AsyncClient, db):
+async def test_a_tombstone_in_a_group_waits_for_its_members(client: AsyncClient, db):
     author, member = await make_user(client), await make_user(client)
-    space = await create_space(client, author)
-    await join(client, member, space, author)
-    shared = {**_entry("prune-shared", deleted=True), "space_ids": [space["space_id"]]}
+    group = await create_group(client, author)
+    await join(client, member, group, author)
+    shared = {**_entry("prune-shared", deleted=True), "group_ids": [group["group_id"]]}
     r = await client.post("/api/v1/sync/push", headers=clean(author), json={"entries": [shared]})
     assert r.json()["accepted"], r.text
     await _pull_and_report(client, author)
@@ -610,9 +610,9 @@ async def test_any_request_counts_as_a_sign_of_life(client: AsyncClient, db):
 
 async def test_hiding_somebody_elses_item_lasts_as_long_as_the_item(client: AsyncClient, db):
     author, member = await make_user(client), await make_user(client)
-    space = await create_space(client, author)
-    await join(client, member, space, author)
-    shared = {**_entry("prune-hidden"), "space_ids": [space["space_id"]]}
+    group = await create_group(client, author)
+    await join(client, member, group, author)
+    shared = {**_entry("prune-hidden"), "group_ids": [group["group_id"]]}
     await client.post("/api/v1/sync/push", headers=clean(author), json={"entries": [shared]})
     r = await client.post("/api/v1/sync/push", headers=clean(member), json={"entries": [_entry("prune-hidden", deleted=True)]})
     assert r.json()["accepted"], r.text
@@ -621,7 +621,7 @@ async def test_hiding_somebody_elses_item_lasts_as_long_as_the_item(client: Asyn
     count = select(func.count()).select_from(SyncEntry).where(SyncEntry.client_id == cid("prune-hidden"))
     await _left(db)
     assert await db.scalar(count) == 2
-    gone = {**_entry("prune-hidden", deleted=True), "space_ids": [space["space_id"]]}
+    gone = {**_entry("prune-hidden", deleted=True), "group_ids": [group["group_id"]]}
     await client.post("/api/v1/sync/push", headers=clean(author), json={"entries": [gone]})
     for who in (author, member):
         await _pull_and_report(client, who)

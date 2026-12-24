@@ -35,8 +35,8 @@ async def test_row_security_is_on_for_every_table_added_since_0022(migrated_engi
             "AND relkind = 'r' AND NOT relrowsecurity"
         ))).scalars().all()
     # Older tables: switched on in the live project by hand, outside the migrations.
-    old = {"alembic_version", "announcements", "blobs", "devices", "profiles", "space_comments",
-           "space_entry_removals", "space_invites", "space_join_requests", "space_memberships", "spaces",
+    old = {"alembic_version", "announcements", "blobs", "devices", "profiles", "group_comments",
+           "group_entry_removals", "group_invites", "group_join_requests", "group_memberships", "groups",
            "sync_cursors", "sync_entries", "user_settings"}
     assert set(rows) <= old
 

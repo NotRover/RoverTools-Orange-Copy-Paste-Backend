@@ -5,7 +5,7 @@ defaults apply to a client made this way: it gets no health check and a retry
 policy of zero attempts. That is the difference between a pooled connection that
 went stale while the service was idle being reconnected, and it surfacing as a
 `ConnectionError` on the next request - which is what turned a presence lookup
-into a 500 on the spaces list.
+into a 500 on the groups list.
 """
 
 from redis.asyncio import Redis, from_url

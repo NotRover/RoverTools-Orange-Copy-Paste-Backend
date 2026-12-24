@@ -50,8 +50,8 @@ def test_ids_survive():
 
 async def test_request_log_has_the_route_template_and_no_path_values(client: AsyncClient, caplog):
     with caplog.at_level(logging.INFO, logger="src.middleware"):
-        resp = await client.get("/api/v1/spaces/SECRET-CODE?token=SECRET")
+        resp = await client.get("/api/v1/groups/SECRET-CODE?token=SECRET")
     assert len(resp.headers["x-request-id"]) == 32
     fields = [r.fields for r in caplog.records if r.message == "request"][-1]
     assert "SECRET" not in json.dumps(fields)
-    assert fields["route"].endswith("/spaces/{space_id}")
+    assert fields["route"].endswith("/groups/{group_id}")

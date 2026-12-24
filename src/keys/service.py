@@ -16,7 +16,7 @@ from src.auth.models import Profile
 from src.auth.service import enforce_umk_proof
 from src.keys.models import AccountKeys
 from src.signed_objects import BadObject, Identity
-from src.spaces.models import SpaceMembership
+from src.groups.models import GroupMembership
 
 
 def require_enabled() -> None:
@@ -119,7 +119,7 @@ async def forget_account(db: AsyncSession, uid: uuid.UUID) -> None:
     if keys is not None:
         await db.delete(keys)
     await db.execute(
-        update(SpaceMembership)
-        .where(SpaceMembership.user_id == uid)
+        update(GroupMembership)
+        .where(GroupMembership.user_id == uid)
         .values(ring_wrap=None, ring_key_number=0, approval=None)
     )

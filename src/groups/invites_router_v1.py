@@ -12,10 +12,10 @@ from src.database import get_db
 from src.limiter import limiter
 from src.dependencies import get_active_claims, get_current_user_id, get_redis
 from src.keys import service as keys
-from src.spaces import invites, member_lists
-from src.spaces import service as spaces_service
-from src.spaces.models import Space, SpaceInvite
-from src.spaces.schemas_v1 import AcceptResponse, AdmitIn, AttachKeyRequest, InviteListResponse
+from src.groups import invites, member_lists
+from src.groups import service as groups_service
+from src.groups.models import Group, GroupInvite
+from src.groups.schemas_v1 import AcceptResponse, AdmitIn, AttachKeyRequest, InviteListResponse
 
 router = APIRouter(prefix="/invites", tags=["invites"])
 
@@ -38,20 +38,20 @@ async def list_invites(
 
     received_rows = (
         await db.scalars(
-            select(SpaceInvite).where(
-                SpaceInvite.status == "pending",
-                SpaceInvite.expires_at > now,
-                (SpaceInvite.invitee_user_id == uid)
-                | (SpaceInvite.invitee_email == caller_email if caller_email else False),
+            select(GroupInvite).where(
+                GroupInvite.status == "pending",
+                GroupInvite.expires_at > now,
+                (GroupInvite.invitee_user_id == uid)
+                | (GroupInvite.invitee_email == caller_email if caller_email else False),
             )
         )
     ).all()
 
     sent_rows = (
         await db.scalars(
-            select(SpaceInvite)
-            .where(SpaceInvite.inviter_id == uid)
-            .order_by(SpaceInvite.created_at.desc())
+            select(GroupInvite)
+            .where(GroupInvite.inviter_id == uid)
+            .order_by(GroupInvite.created_at.desc())
             .limit(50)
         )
     ).all()
@@ -69,12 +69,12 @@ async def attach_invite_key(
     db: AsyncSession = Depends(get_db),
     claims: dict = Depends(get_active_claims),
 ):
-    """Attach the Space Key, wrapped for the invitee, to a pending invite.
+    """Attach the Group Key, wrapped for the invitee, to a pending invite.
 
     The inviter's client calls this right after creating the invite, using the
     `invitee_identity_pubkey` the create returned. The wrap moves into the
     membership row when the invite is accepted, which is what lets a new member
-    read the space immediately rather than waiting for another member's app to be
+    read the group immediately rather than waiting for another member's app to be
     running.
 
     Inviter only, and only while the invite is pending: a spent invite has already
@@ -83,7 +83,7 @@ async def attach_invite_key(
     Requires: Bearer token (Supabase JWT).
     """
     uid = uuid.UUID(claims["sub"])
-    inv = await db.scalar(select(SpaceInvite).where(SpaceInvite.id == invite_id))
+    inv = await db.scalar(select(GroupInvite).where(GroupInvite.id == invite_id))
     if not inv:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invite not found")
     if inv.inviter_id != uid:
@@ -92,7 +92,7 @@ async def attach_invite_key(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail=f"Invite already {inv.status}"
         )
-    inv.wrapped_space_keys = body.wrapped_space_keys
+    inv.wrapped_group_keys = body.wrapped_group_keys
     await db.commit()
 
 
@@ -106,19 +106,19 @@ async def attach_admission(
     """The v3 counterpart of `/key`. Inviter only, while the invite is pending, and only
     once the invitee has an account with an identity.
 
-    409 `list_changed` when the space moved on: read its chain and sign again.
+    409 `list_changed` when the group moved on: read its chain and sign again.
 
     Requires: Bearer token (Supabase JWT).
     """
     uid = uuid.UUID(claims["sub"])
-    inv = await db.scalar(select(SpaceInvite).where(SpaceInvite.id == invite_id, SpaceInvite.inviter_id == uid))
+    inv = await db.scalar(select(GroupInvite).where(GroupInvite.id == invite_id, GroupInvite.inviter_id == uid))
     if inv is None or inv.invitee_user_id is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invite not found")
     if inv.status != "pending":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Invite already {inv.status}")
-    space = await db.get_one(Space, inv.space_id)
-    await member_lists.check_admission(db, space, uid, inv.invitee_user_id, body)
-    inv.approval, inv.ring_wrap, inv.ring_key_number = body.approval, body.ring_wrap, space.key_number
+    group = await db.get_one(Group, inv.group_id)
+    await member_lists.check_admission(db, group, uid, inv.invitee_user_id, body)
+    inv.approval, inv.ring_wrap, inv.ring_key_number = body.approval, body.ring_wrap, group.key_number
     await db.commit()
 
 
@@ -131,9 +131,9 @@ async def accept_invite(
     redis: Redis = Depends(get_redis),
     claims: dict = Depends(get_active_claims),
 ):
-    """Accept an invite addressed to the caller and join its space.
+    """Accept an invite addressed to the caller and join its group.
 
-    Emits the same events as an invite-code join (`space:membership_changed`)
+    Emits the same events as an invite-code join (`group:membership_changed`)
     plus `invite:updated` to the inviter.
 
     403 `email_unverified` when the token says the address is not verified: an
@@ -147,15 +147,15 @@ async def accept_invite(
     inv = await invites.get_invite_for_invitee(db, invite_id, claims)
     uid = uuid.UUID(claims["sub"])
 
-    s = await db.scalar(select(Space).where(Space.id == inv.space_id))
+    s = await db.scalar(select(Group).where(Group.id == inv.group_id))
     if not s:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Space no longer exists")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group no longer exists")
 
     # The inviter may have wrapped the keyring for this account already, in which
-    # case the membership starts with a key and this member can read the space
+    # case the membership starts with a key and this member can read the group
     # straight away - nobody else has to be online.
-    await spaces_service.add_membership(
-        db, s, uid, wrapped_space_keys=inv.wrapped_space_keys, wrapped_by=inv.inviter_id,
+    await groups_service.add_membership(
+        db, s, uid, wrapped_group_keys=inv.wrapped_group_keys, wrapped_by=inv.inviter_id,
         # A wrap for a key replaced since is no use, and its approval has ended with it.
         admission=(inv.approval, inv.ring_wrap)
         if inv.approval and inv.ring_wrap and inv.ring_key_number == s.key_number else None,
@@ -164,15 +164,15 @@ async def accept_invite(
     inv.invitee_user_id = uid
     # The wrap has moved to the membership row; leaving a copy on a spent invite
     # keeps key material around for no reason.
-    inv.wrapped_space_keys = inv.approval = inv.ring_wrap = None
+    inv.wrapped_group_keys = inv.approval = inv.ring_wrap = None
     await db.commit()
 
     user_id = str(uid)
-    await rt.publish_space_membership_changed(redis, str(s.id), "joined", user_id)
+    await rt.publish_group_membership_changed(redis, str(s.id), "joined", user_id)
     await rt.publish_membership_changed_to_user(redis, user_id, str(s.id), "joined")
     await rt.publish_invite_updated(redis, str(inv.inviter_id), str(inv.id), "accepted", str(s.id))
 
-    return AcceptResponse(space_id=s.id, name=s.name)
+    return AcceptResponse(group_id=s.id, name=s.name)
 
 
 @router.post("/{invite_id}/decline", status_code=204)
@@ -192,7 +192,7 @@ async def decline_invite(
     inv.status = "declined"
     inv.invitee_user_id = uuid.UUID(claims["sub"])
     await db.commit()
-    await rt.publish_invite_updated(redis, str(inv.inviter_id), str(inv.id), "declined", str(inv.space_id))
+    await rt.publish_invite_updated(redis, str(inv.inviter_id), str(inv.id), "declined", str(inv.group_id))
 
 
 @router.delete("/{invite_id}", status_code=204)
@@ -209,7 +209,7 @@ async def revoke_invite(
     Requires: Bearer token + X-Device-Id header.
     """
     user_id, _ = current
-    inv = await db.scalar(select(SpaceInvite).where(SpaceInvite.id == invite_id))
+    inv = await db.scalar(select(GroupInvite).where(GroupInvite.id == invite_id))
     if not inv:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invite not found")
     if str(inv.inviter_id) != user_id:
@@ -220,5 +220,5 @@ async def revoke_invite(
     await db.commit()
     if inv.invitee_user_id:
         await rt.publish_invite_updated(
-            redis, str(inv.invitee_user_id), str(inv.id), "revoked", str(inv.space_id)
+            redis, str(inv.invitee_user_id), str(inv.id), "revoked", str(inv.group_id)
         )

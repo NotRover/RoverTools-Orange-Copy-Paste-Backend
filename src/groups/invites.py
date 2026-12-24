@@ -1,14 +1,14 @@
-"""Addressed space invites — the persistent counterpart to bearer invite codes.
+"""Addressed group invites — the persistent counterpart to bearer invite codes.
 
 An invite targets one email. It survives the invitee being offline and gives
 the inviter visibility into its fate. Creating one for an address that belongs to
 an account publishes `invite:received` to the invitee and sends a best-effort
-email carrying the space's short code as the fallback join path. An address
+email carrying the group's short code as the fallback join path. An address
 nobody has signed up with gets the same answer and a pending row, but no event
 and no email: the response must not tell the inviter whether an address is
 registered, and mailing strangers is not something an invite is for. Should that
 address sign up later, the row matches their token's email claim like any other.
-Accepting joins the space directly by invite id.
+Accepting joins the group directly by invite id.
 
 Status lifecycle: pending → accepted | declined (invitee) | revoked (inviter).
 Expiry is judged against `expires_at` at read/accept time rather than by a
@@ -26,8 +26,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src import email, realtime as rt
 from src.auth.models import Profile
 from src.keys.models import AccountKeys
-from src.spaces.models import Space, SpaceInvite, SpaceMembership
-from src.spaces.schemas_v1 import InviteOut
+from src.groups.models import Group, GroupInvite, GroupMembership
+from src.groups.schemas_v1 import InviteOut
 
 _INVITE_TTL_HOURS = 72
 # A re-invite inside this window refreshes the row but sends no second email.
@@ -42,10 +42,10 @@ def now_ms() -> int:
 
 
 async def invite_to_out(
-    db: AsyncSession, inv: SpaceInvite, s: Space | None = None, *, for_inviter: bool = False
+    db: AsyncSession, inv: GroupInvite, s: Group | None = None, *, for_inviter: bool = False
 ) -> InviteOut:
     if s is None:
-        s = await db.scalar(select(Space).where(Space.id == inv.space_id))
+        s = await db.scalar(select(Group).where(Group.id == inv.group_id))
     inviter = await db.scalar(select(Profile).where(Profile.id == inv.inviter_id))
     invitee_pubkey = invitee_v3 = None
     if for_inviter and inv.invitee_user_id is not None:
@@ -58,8 +58,8 @@ async def invite_to_out(
         )
     return InviteOut(
         id=inv.id,
-        space_id=inv.space_id,
-        space_name=s.name if s else "",
+        group_id=inv.group_id,
+        group_name=s.name if s else "",
         inviter_id=inv.inviter_id,
         inviter_name=inviter.display_name if inviter else "",
         invitee_email=inv.invitee_email,
@@ -68,7 +68,7 @@ async def invite_to_out(
         expires_at=inv.expires_at,
         invitee_identity_pubkey=invitee_pubkey,
         invitee_user_id=invitee_v3,
-        has_space_key=inv.wrapped_space_keys is not None,
+        has_group_key=inv.wrapped_group_keys is not None,
     )
 
 
@@ -76,12 +76,12 @@ async def create_invite(
     db: AsyncSession,
     redis: Redis,
     background: BackgroundTasks,
-    space: Space,
+    group: Group,
     inviter_id: str,
     invitee_email: str,
 ) -> InviteOut:
     """Create (or refresh) a pending invite from `inviter_id` to `invitee_email`
-    for `space`. When the address belongs to an account, notify the invitee over
+    for `group`. When the address belongs to an account, notify the invitee over
     WS and queue the invite email (not again within the resend cooldown). The
     response is the same shape either way. Callers have already verified the
     inviter may invite."""
@@ -98,20 +98,20 @@ async def create_invite(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="That's your own email")
 
         already_member = await db.scalar(
-            select(SpaceMembership).where(
-                SpaceMembership.space_id == space.id, SpaceMembership.user_id == invitee.id
+            select(GroupMembership).where(
+                GroupMembership.group_id == group.id, GroupMembership.user_id == invitee.id
             )
         )
         if already_member:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Already a member")
 
-    # One live invite per (space, email): refresh the pending row instead of
+    # One live invite per (group, email): refresh the pending row instead of
     # stacking duplicates the invitee would see as repeated notifications.
     invite = await db.scalar(
-        select(SpaceInvite).where(
-            SpaceInvite.space_id == space.id,
-            SpaceInvite.invitee_email == normalized,
-            SpaceInvite.status == "pending",
+        select(GroupInvite).where(
+            GroupInvite.group_id == group.id,
+            GroupInvite.invitee_email == normalized,
+            GroupInvite.status == "pending",
         )
     )
     expires_at = int((datetime.now(UTC) + timedelta(hours=_INVITE_TTL_HOURS)).timestamp() * 1000)
@@ -127,10 +127,10 @@ async def create_invite(
         invite.invitee_user_id = invitee_id
         # A re-invite starts the handover again: the ring may have rotated since,
         # and attaching the new one is the inviter's next call.
-        invite.wrapped_space_keys = invite.approval = invite.ring_wrap = None
+        invite.wrapped_group_keys = invite.approval = invite.ring_wrap = None
     else:
-        invite = SpaceInvite(
-            space_id=space.id,
+        invite = GroupInvite(
+            group_id=group.id,
             inviter_id=inviter_uuid,
             invitee_email=normalized,
             invitee_user_id=invitee_id,
@@ -142,7 +142,7 @@ async def create_invite(
     await db.commit()
     await db.refresh(invite)
 
-    out = await invite_to_out(db, invite, space, for_inviter=True)
+    out = await invite_to_out(db, invite, group, for_inviter=True)
     if invitee is None:
         return out
 
@@ -151,7 +151,7 @@ async def create_invite(
     await rt.publish_invite_received(
         redis,
         str(invitee.id),
-        out.model_dump(mode="json", exclude={"invitee_identity_pubkey", "invitee_user_id", "has_space_key"}),
+        out.model_dump(mode="json", exclude={"invitee_identity_pubkey", "invitee_user_id", "has_group_key"}),
     )
 
     if recently_sent:
@@ -161,12 +161,12 @@ async def create_invite(
     return out
 
 
-def _is_expired(inv: SpaceInvite) -> bool:
+def _is_expired(inv: GroupInvite) -> bool:
     return inv.expires_at < now_ms()
 
 
-async def get_invite_for_invitee(db: AsyncSession, invite_id: uuid.UUID, claims: dict) -> SpaceInvite:
-    inv = await db.scalar(select(SpaceInvite).where(SpaceInvite.id == invite_id))
+async def get_invite_for_invitee(db: AsyncSession, invite_id: uuid.UUID, claims: dict) -> GroupInvite:
+    inv = await db.scalar(select(GroupInvite).where(GroupInvite.id == invite_id))
     if not inv:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invite not found")
     uid = uuid.UUID(claims["sub"])

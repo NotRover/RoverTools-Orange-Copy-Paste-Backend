@@ -90,7 +90,7 @@ TEMPLATES = {
         "Confirm your new email",
         _para(
             "Confirm this address to finish moving your Orange Copy Paste account to it. "
-            "Your synced items and spaces are unaffected."
+            "Your synced items and groups are unaffected."
         )
         + _button("Confirm new email")
         + _fine("If you did not ask to change your email, ignore this message."),

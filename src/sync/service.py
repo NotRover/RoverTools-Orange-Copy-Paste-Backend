@@ -18,7 +18,7 @@ from src.blobs import service as blobs
 from src.blobs.schemas_v1 import ConfirmUploadBody
 from src.keys import service as keys
 from src.signed_objects import BadObject, Identity
-from src.spaces.models import SpaceEntryRemoval, SpaceMembership
+from src.groups.models import GroupEntryRemoval, GroupMembership
 from src.sync.models import SyncCursor, SyncEntry
 from src.sync.schemas_v1 import (
     AcceptedEntry,
@@ -34,18 +34,18 @@ from src.tracing.models import SyncAction
 _TOMBSTONE_CAP_FACTOR = 3
 # The refusals no retry can fix. `sync_push` raises them, which undoes the batch.
 _FATAL = ("not_a_member", "invalid_blob", "unsigned_removal")
-# How long a record of "this item left this space" is kept. A device away for longer
+# How long a record of "this item left this group" is kept. A device away for longer
 # is told its removals are incomplete, so it can compare its whole list instead.
 REMOVAL_RETENTION_MS = 90 * 24 * 3600 * 1000
 
 
 @dataclass(frozen=True)
 class Withdrawal:
-    """One entry, and the spaces it just left. Internal — not a wire schema."""
+    """One entry, and the groups it just left. Internal — not a wire schema."""
 
     client_id: str
     entry_type: str
-    space_ids: list[str]
+    group_ids: list[str]
     trace_id: uuid.UUID
     removals: dict[str, str]
 
@@ -104,7 +104,7 @@ async def push_entries(
         metrics.sync_results.inc(action=action, result=result, reason=row["reason"] or "")
         log_step(
             result, trace_id=row["trace_id"], user_id=user_id, device_id=device_id, action=action,
-            item_id=entry.client_id, entry_type=entry.entry_type, space_ids=[str(s) for s in entry.space_ids],
+            item_id=entry.client_id, entry_type=entry.entry_type, group_ids=[str(s) for s in entry.group_ids],
             reason=row["reason"], server_ts=row["server_ts"], ms=entry.ms,
         )
         if row["reason"]:
@@ -128,7 +128,7 @@ async def push_entries(
                 encrypted_content="" if gone else entry.encrypted_content,
                 encrypted_metadata=None if gone else entry.encrypted_metadata,
                 created_at=row["created_at"], updated_at=row["updated_at"], server_ts=row["server_ts"],
-                deleted_at=entry.deleted_at, pinned=entry.pinned, space_ids=entry.space_ids,
+                deleted_at=entry.deleted_at, pinned=entry.pinned, group_ids=entry.group_ids,
                 wrapped_keys="{}" if gone else entry.wrapped_keys,
                 blob_key=None if gone else entry.blob_key, blob_size=None if gone else entry.blob_size,
                 trace_id=row["trace_id"], format=entry.format, version=row["version"], record=entry.record,
@@ -164,19 +164,19 @@ def _check_record(entry: PushEntry, signer: Identity) -> dict:
         if r.metadata_hash != objects.metadata_hash(objects.decode(entry.encrypted_metadata or "")):
             raise BadObject("metadata does not match its hash")
     keys = {}
-    if set(entry.shares) != ({str(s) for s in entry.space_ids} if not r.deleted else set()):
-        raise BadObject("one share for each space")
-    for space_id, share in entry.shares.items():
+    if set(entry.shares) != ({str(s) for s in entry.group_ids} if not r.deleted else set()):
+        raise BadObject("one share for each group")
+    for group_id, share in entry.shares.items():
         s = objects.share(share, signer)
-        if (str(s.space_id), s.item_id, s.entry_type, s.key_commitment) != (
-            space_id, r.item_id, r.entry_type, r.key_commitment
+        if (str(s.group_id), s.item_id, s.entry_type, s.key_commitment) != (
+            group_id, r.item_id, r.entry_type, r.key_commitment
         ):
             raise BadObject("a share for something else")
-        keys[space_id] = s.key_number
-    for space_id, removal in entry.removals.items():
+        keys[group_id] = s.key_number
+    for group_id, removal in entry.removals.items():
         gone = objects.removal(removal, signer)
-        if (str(gone.space_id), gone.author, gone.item_id, gone.entry_type) != (
-            space_id, signer.user_id, r.item_id, r.entry_type
+        if (str(gone.group_id), gone.author, gone.item_id, gone.entry_type) != (
+            group_id, signer.user_id, r.item_id, r.entry_type
         ):
             raise BadObject("a removal of something else")
     return {"version": r.version, "base_version": r.base_version, "share_keys": keys}
@@ -262,7 +262,7 @@ async def _log_refused_batch(
             SyncAction(
                 trace_id=entry.trace_id, at=now, user_id=uuid.UUID(user_id), device_id=uuid.UUID(device_id),
                 action=action, item_id=entry.client_id, entry_type=entry.entry_type,
-                space_ids=entry.space_ids, result="refused", reason=reason, ms=entry.ms,
+                group_ids=entry.group_ids, result="refused", reason=reason, ms=entry.ms,
             )
         )
         metrics.sync_results.inc(action=action, result="refused", reason=reason)
@@ -294,26 +294,26 @@ async def pull_entries(
     limit: int,
     entry_type: str,
     max_format: int = 2,
-) -> tuple[list[SyncEntryOut], list[SpaceEntryRemoval], int | None]:
+) -> tuple[list[SyncEntryOut], list[GroupEntryRemoval], int | None]:
     uid = uuid.UUID(user_id)
 
-    # A device pulls its own user's entries plus anything shared into a space it
-    # belongs to. Without the space arm, entries shared by another member only
+    # A device pulls its own user's entries plus anything shared into a group it
+    # belongs to. Without the group arm, entries shared by another member only
     # ever arrive over the live WebSocket fan-out — so a member who was offline
     # when they were pushed would never receive them at all.
     visible = [and_(SyncEntry.user_id == uid, SyncEntry.server_ts > after_ts)]
 
     memberships = (
-        await db.scalars(select(SpaceMembership).where(SpaceMembership.user_id == uid))
+        await db.scalars(select(GroupMembership).where(GroupMembership.user_id == uid))
     ).all()
     for m in memberships:
         arm = and_(
-            SyncEntry.space_ids.overlap([m.space_id]),
+            SyncEntry.group_ids.overlap([m.group_id]),
             SyncEntry.server_ts > after_ts,
         )
         # `history_from_ts` is the owner's share-history choice resolved at join
         # time; NULL means no floor. Applied per membership because the caller may
-        # have full history in one space and post-join-only in another.
+        # have full history in one group and post-join-only in another.
         if m.history_from_ts is not None:
             arm = and_(arm, SyncEntry.server_ts >= m.history_from_ts)
         visible.append(arm)
@@ -324,33 +324,33 @@ async def pull_entries(
         q = q.where(SyncEntry.entry_type == entry_type)
 
     rows, entries_next = await _page(db, q, SyncEntry, limit)
-    member_spaces = {m.space_id for m in memberships}
-    out = [entry_view(r, uid, member_spaces) for r in rows]
+    member_groups = {m.group_id for m in memberships}
+    out = [entry_view(r, uid, member_groups) for r in rows]
 
     removals, removals_next = await _pull_removals(db, memberships, after_ts, limit, entry_type)
 
     return out, removals, merge_cursors(entries_next, removals_next)
 
 
-def entry_view(row: SyncEntry, reader: uuid.UUID, reader_spaces: set[uuid.UUID]) -> SyncEntryOut:
+def entry_view(row: SyncEntry, reader: uuid.UUID, reader_groups: set[uuid.UUID]) -> SyncEntryOut:
     """A row as one reader may see it.
 
-    The author sees their row whole. Anyone else reached it through a space, and
-    sees only the spaces they are in and the wraps for those spaces: the other
-    spaces an entry went to, and the personal wrap under the author's UMK, are
+    The author sees their row whole. Anyone else reached it through a group, and
+    sees only the groups they are in and the wraps for those groups: the other
+    groups an entry went to, and the personal wrap under the author's UMK, are
     the author's business.
     """
     out = SyncEntryOut.model_validate(row)
     if row.user_id == reader:
         return out
-    shown = [s for s in (row.space_ids or []) if s in reader_spaces]
+    shown = [s for s in (row.group_ids or []) if s in reader_groups]
     try:
         keys: Any = json.loads(row.wrapped_keys or "{}")
     except json.JSONDecodeError:
         keys = {}
     kept = {str(s): keys[str(s)] for s in shown if str(s) in keys} if isinstance(keys, dict) else {}
     shares = {str(s): row.shares[str(s)] for s in shown if str(s) in row.shares}
-    return out.model_copy(update={"space_ids": shown, "wrapped_keys": json.dumps(kept), "shares": shares})
+    return out.model_copy(update={"group_ids": shown, "wrapped_keys": json.dumps(kept), "shares": shares})
 
 
 def merge_cursors(entries_next: int | None, removals_next: int | None) -> int | None:
@@ -373,7 +373,7 @@ def merge_cursors(entries_next: int | None, removals_next: int | None) -> int | 
     return min(truncations) if truncations else None
 
 
-async def _page[T: (SyncEntry, SpaceEntryRemoval)](
+async def _page[T: (SyncEntry, GroupEntryRemoval)](
     db: AsyncSession, q: Select[tuple[T]], model: type[T], limit: int
 ) -> tuple[list[T], int | None]:
     """One page of `q`, and the cursor to resume from - never splitting a timestamp.
@@ -402,16 +402,16 @@ async def _page[T: (SyncEntry, SpaceEntryRemoval)](
 
 async def _pull_removals(
     db: AsyncSession,
-    memberships: Sequence[SpaceMembership],
+    memberships: Sequence[GroupMembership],
     after_ts: int,
     limit: int,
     entry_type: str,
-) -> tuple[list[SpaceEntryRemoval], int | None]:
-    """Entries that left this caller's spaces since their cursor.
+) -> tuple[list[GroupEntryRemoval], int | None]:
+    """Entries that left this caller's groups since their cursor.
 
     The second half of a pull, and the only way a device that was not connected
-    at the time can learn a withdrawal happened: removing an entry from a space
-    strips the space id from `space_ids`, and the entries query above matches on
+    at the time can learn a withdrawal happened: removing an entry from a group
+    strips the group id from `group_ids`, and the entries query above matches on
     exactly that, so the row it would need to notice is not in the result set at
     all - it is absent, which is indistinguishable from an entry that never
     existed.
@@ -425,17 +425,17 @@ async def _pull_removals(
     arms = []
     for m in memberships:
         arm = and_(
-            SpaceEntryRemoval.space_id == m.space_id,
-            SpaceEntryRemoval.server_ts > after_ts,
+            GroupEntryRemoval.group_id == m.group_id,
+            GroupEntryRemoval.server_ts > after_ts,
         )
         if m.history_from_ts is not None:
-            arm = and_(arm, SpaceEntryRemoval.server_ts >= m.history_from_ts)
+            arm = and_(arm, GroupEntryRemoval.server_ts >= m.history_from_ts)
         arms.append(arm)
 
-    q = select(SpaceEntryRemoval).where(or_(*arms))
+    q = select(GroupEntryRemoval).where(or_(*arms))
     if entry_type in ("clipboard", "note"):
-        q = q.where(SpaceEntryRemoval.entry_type == entry_type)
-    return await _page(db, q, SpaceEntryRemoval, limit)
+        q = q.where(GroupEntryRemoval.entry_type == entry_type)
+    return await _page(db, q, GroupEntryRemoval, limit)
 
 
 # ── Cursor ────────────────────────────────────────────────────────────────────

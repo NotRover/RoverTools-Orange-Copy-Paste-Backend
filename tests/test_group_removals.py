@@ -1,10 +1,10 @@
-"""Withdrawing an entry from a space has to leave a record a pull can read.
+"""Withdrawing an entry from a group has to leave a record a pull can read.
 
-The bug: removing an entry from a space strips the space id from
-`sync_entries.space_ids`, and pull's space arm matches on exactly that array. So
+The bug: removing an entry from a group strips the group id from
+`sync_entries.group_ids`, and pull's group arm matches on exactly that array. So
 from that instant the row is not "changed" and not "deleted" to a member - it is
 absent, indistinguishable from an entry that never existed. The only signal was
-the `space:entry_removed` event, and an event reaches whoever is connected when
+the `group:entry_removed` event, and an event reaches whoever is connected when
 it fires. A member whose device was closed came back, pulled, matched nothing,
 and kept its copy of withdrawn content indefinitely - with a healthy Redis, a
 successful publish, and nothing failing anywhere.
@@ -21,7 +21,7 @@ from httpx import AsyncClient
 
 from src.sync.models import SyncEntry
 from src.sync.service import merge_cursors
-from tests.test_spaces_invites import clean, create_space, join, make_user
+from tests.test_groups_invites import clean, create_group, join, make_user
 
 
 # ── The watermark rule ───────────────────────────────────────────────
@@ -45,7 +45,7 @@ def test_the_cursor_never_passes_an_incomplete_removal_stream():
     Entries paginated out at 1000 while removals stopped at 300. Advancing to
     1000 would step the device over every removal between 300 and 1000, and a
     missed removal is the single fact here that no later pull re-derives - the
-    row it would have to match on no longer carries the space id.
+    row it would have to match on no longer carries the group id.
     """
     assert merge_cursors(1000, 300) == 300
 
@@ -79,7 +79,7 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
-async def _plant_row(db, user_id: str, label: str, space_id: str, ts: int) -> None:
+async def _plant_row(db, user_id: str, label: str, group_id: str, ts: int) -> None:
     """A second account's row under the same client_id, written straight to the
     table: push refuses to create one now, but rows like it are still stored
     from client builds that pushed entries they had received."""
@@ -94,14 +94,14 @@ async def _plant_row(db, user_id: str, label: str, space_id: str, ts: int) -> No
             created_at=ts - 1000,
             updated_at=ts,
             server_ts=ts,
-            space_ids=[uuid.UUID(space_id)],
+            group_ids=[uuid.UUID(group_id)],
             wrapped_keys="{}",
         )
     )
     await db.commit()
 
 
-def _shared_entry(label: str, space_id: str, ts: int) -> dict:
+def _shared_entry(label: str, group_id: str, ts: int) -> dict:
     return {
         "client_id": cid(label),
         "entry_type": "clipboard",
@@ -109,8 +109,8 @@ def _shared_entry(label: str, space_id: str, ts: int) -> dict:
         "encrypted_content": "c2hhcmVkLXNlY3JldA==",
         "created_at": ts - 1000,
         "updated_at": ts,
-        "space_ids": [space_id],
-        "wrapped_keys": '{"personal":"aaa","%s":"bbb"}' % space_id,
+        "group_ids": [group_id],
+        "wrapped_keys": '{"personal":"aaa","%s":"bbb"}' % group_id,
     }
 
 
@@ -129,34 +129,34 @@ async def test_the_recorded_author_is_not_whichever_row_came_back_first(client: 
     Rows are keyed `(user_id, client_id, entry_type)`, so two accounts can each
     hold a row under one `client_id` - a client build that pushed an entry it had
     received produced exactly that, and those rows are still on the server. The
-    owner path clears every one of them, while `space_entry_removals` has a
-    unique index on (space_id, client_id, entry_type) and so has room for one
+    owner path clears every one of them, while `group_entry_removals` has a
+    unique index on (group_id, client_id, entry_type) and so has room for one
     author.
 
     It used to take `matched[0]`, and that list is unordered. When the member's
     row came back first the removal was recorded as author=member,
     removed_by=owner - two different ids for what was the owner taking down
     their own item - and every client computing "did the author remove this"
-    from the pair reported the owner as having been moderated by a space owner.
+    from the pair reported the owner as having been moderated by a group owner.
 
     The owner wrote one of these rows, so the owner is who the record has to
     name.
     """
     owner = await make_user(client, "owner-author@example.com")
     member = await make_user(client, "member-author@example.com")
-    space = await create_space(client, owner)
-    space_id = space["space_id"]
-    await join(client, member, space, owner)
+    group = await create_group(client, owner)
+    group_id = group["group_id"]
+    await join(client, member, group, owner)
 
     ts = _now_ms() - 10_000
     # Both accounts hold a row under the same client_id. Order matters: the
     # member's is written first, so it is the older one and the likelier to be
     # returned first by a query with no ORDER BY.
-    await _plant_row(db, member["_user_id"], "cid-contested", space_id, ts)
-    await _plant_row(db, owner["_user_id"], "cid-contested", space_id, ts + 1000)
+    await _plant_row(db, member["_user_id"], "cid-contested", group_id, ts)
+    await _plant_row(db, owner["_user_id"], "cid-contested", group_id, ts + 1000)
 
     gone = await client.delete(
-        f"/api/v1/spaces/{space_id}/entries/{cid('cid-contested')}?entry_type=clipboard",
+        f"/api/v1/groups/{group_id}/entries/{cid('cid-contested')}?entry_type=clipboard",
         headers=clean(owner),
     )
     assert gone.status_code == 204, gone.text
@@ -182,17 +182,17 @@ async def test_a_contested_client_id_names_an_author_stably(client: AsyncClient,
     owner = await make_user(client, "arbiter@example.com")
     first = await make_user(client, "first@example.com")
     second = await make_user(client, "second@example.com")
-    space = await create_space(client, owner)
-    space_id = space["space_id"]
-    await join(client, first, space, owner)
-    await join(client, second, space, owner)
+    group = await create_group(client, owner)
+    group_id = group["group_id"]
+    await join(client, first, group, owner)
+    await join(client, second, group, owner)
 
     ts = _now_ms() - 10_000
     for who, at in ((first, ts), (second, ts + 1000)):
-        await _plant_row(db, who["_user_id"], "cid-neither", space_id, at)
+        await _plant_row(db, who["_user_id"], "cid-neither", group_id, at)
 
     gone = await client.delete(
-        f"/api/v1/spaces/{space_id}/entries/{cid('cid-neither')}?entry_type=clipboard",
+        f"/api/v1/groups/{group_id}/entries/{cid('cid-neither')}?entry_type=clipboard",
         headers=clean(owner),
     )
     assert gone.status_code == 204, gone.text
@@ -217,13 +217,13 @@ async def test_a_member_who_was_offline_learns_the_entry_was_withdrawn(client: A
     """
     owner = await make_user(client, "owner@example.com")
     member = await make_user(client, "member@example.com")
-    space = await create_space(client, owner)
-    space_id = space["space_id"]
-    await join(client, member, space, owner)
+    group = await create_group(client, owner)
+    group_id = group["group_id"]
+    await join(client, member, group, owner)
 
     pushed = await client.post(
         "/api/v1/sync/push",
-        json={"entries": [_shared_entry("cid-withdrawn", space_id, _now_ms() - 10_000)]},
+        json={"entries": [_shared_entry("cid-withdrawn", group_id, _now_ms() - 10_000)]},
         headers=clean(owner),
     )
     assert pushed.status_code == 200, pushed.text
@@ -235,7 +235,7 @@ async def test_a_member_who_was_offline_learns_the_entry_was_withdrawn(client: A
 
     # The owner takes it down while the member is not connected.
     gone = await client.delete(
-        f"/api/v1/spaces/{space_id}/entries/{cid('cid-withdrawn')}?entry_type=clipboard",
+        f"/api/v1/groups/{group_id}/entries/{cid('cid-withdrawn')}?entry_type=clipboard",
         headers=clean(owner),
     )
     assert gone.status_code == 204, gone.text
@@ -249,7 +249,7 @@ async def test_a_member_who_was_offline_learns_the_entry_was_withdrawn(client: A
     assert len(after["removals"]) == 1, after
     removal = after["removals"][0]
     assert removal["client_id"] == cid("cid-withdrawn")
-    assert removal["space_id"] == space_id
+    assert removal["group_id"] == group_id
     assert removal["entry_type"] == "clipboard"
     # Moderated, not self-withdrawn: the pair is what lets the client say which.
     assert removal["author_id"] == owner["_user_id"]
@@ -258,26 +258,26 @@ async def test_a_member_who_was_offline_learns_the_entry_was_withdrawn(client: A
 
 @pytest.mark.asyncio
 async def test_un_sharing_by_push_is_recorded_too(client: AsyncClient):
-    """The other way an entry leaves a space: the author re-pushes it with the
-    space dropped from `space_ids`. Same hole, different route in."""
+    """The other way an entry leaves a group: the author re-pushes it with the
+    group dropped from `group_ids`. Same hole, different route in."""
     owner = await make_user(client, "author@example.com")
     member = await make_user(client, "reader@example.com")
-    space = await create_space(client, owner)
-    space_id = space["space_id"]
-    await join(client, member, space, owner)
+    group = await create_group(client, owner)
+    group_id = group["group_id"]
+    await join(client, member, group, owner)
 
     ts = _now_ms() - 10_000
     r1 = await client.post(
         "/api/v1/sync/push",
-        json={"entries": [_shared_entry("cid-unshared", space_id, ts)]},
+        json={"entries": [_shared_entry("cid-unshared", group_id, ts)]},
         headers=clean(owner),
     )
     assert r1.status_code == 200, r1.text
     cursor = max(e["server_ts"] for e in (await _pull(client, member))["entries"])
 
-    # Re-push with no spaces: an un-share.
-    unshared = _shared_entry("cid-unshared", space_id, ts + 1000)
-    unshared["space_ids"] = []
+    # Re-push with no groups: an un-share.
+    unshared = _shared_entry("cid-unshared", group_id, ts + 1000)
+    unshared["group_ids"] = []
     unshared["wrapped_keys"] = '{"personal":"aaa"}'
     r2 = await client.post("/api/v1/sync/push", json={"entries": [unshared]}, headers=clean(owner))
     assert r2.status_code == 200, r2.text
@@ -298,23 +298,23 @@ async def test_a_re_shared_entry_survives_its_own_removal_record(client: AsyncCl
     which is why the contract fixes that order rather than leaving it to taste."""
     owner = await make_user(client, "owner2@example.com")
     member = await make_user(client, "member2@example.com")
-    space = await create_space(client, owner)
-    space_id = space["space_id"]
-    await join(client, member, space, owner)
+    group = await create_group(client, owner)
+    group_id = group["group_id"]
+    await join(client, member, group, owner)
 
     ts = _now_ms() - 10_000
     await client.post(
         "/api/v1/sync/push",
-        json={"entries": [_shared_entry("cid-again", space_id, ts)]},
+        json={"entries": [_shared_entry("cid-again", group_id, ts)]},
         headers=clean(owner),
     )
     await client.delete(
-        f"/api/v1/spaces/{space_id}/entries/{cid('cid-again')}?entry_type=clipboard",
+        f"/api/v1/groups/{group_id}/entries/{cid('cid-again')}?entry_type=clipboard",
         headers=clean(owner),
     )
     again = await client.post(
         "/api/v1/sync/push",
-        json={"entries": [_shared_entry("cid-again", space_id, ts + 5000)]},
+        json={"entries": [_shared_entry("cid-again", group_id, ts + 5000)]},
         headers=clean(owner),
     )
     assert again.status_code == 200, again.text
@@ -330,24 +330,24 @@ async def test_a_re_shared_entry_survives_its_own_removal_record(client: AsyncCl
 
 @pytest.mark.asyncio
 async def test_removing_twice_leaves_one_record_with_the_later_timestamp(client: AsyncClient):
-    """The unique index on (space_id, client_id, entry_type) is the upsert target,
+    """The unique index on (group_id, client_id, entry_type) is the upsert target,
     so a share/withdraw/re-share/withdraw cycle updates in place instead of
     accumulating a history nobody reads."""
     owner = await make_user(client, "owner3@example.com")
     member = await make_user(client, "member3@example.com")
-    space = await create_space(client, owner)
-    space_id = space["space_id"]
-    await join(client, member, space, owner)
+    group = await create_group(client, owner)
+    group_id = group["group_id"]
+    await join(client, member, group, owner)
 
     ts = _now_ms() - 10_000
     for offset in (0, 5000):
         await client.post(
             "/api/v1/sync/push",
-            json={"entries": [_shared_entry("cid-twice", space_id, ts + offset)]},
+            json={"entries": [_shared_entry("cid-twice", group_id, ts + offset)]},
             headers=clean(owner),
         )
         gone = await client.delete(
-            f"/api/v1/spaces/{space_id}/entries/{cid('cid-twice')}?entry_type=clipboard",
+            f"/api/v1/groups/{group_id}/entries/{cid('cid-twice')}?entry_type=clipboard",
             headers=clean(owner),
         )
         assert gone.status_code == 204, gone.text
@@ -358,21 +358,21 @@ async def test_removing_twice_leaves_one_record_with_the_later_timestamp(client:
 
 
 @pytest.mark.asyncio
-async def test_a_stranger_is_not_told_about_another_space(client: AsyncClient):
+async def test_a_stranger_is_not_told_about_another_group(client: AsyncClient):
     """Removals are scoped by membership exactly as entries are. Leaking them
     would be a slow disclosure of what other people share and take down."""
     owner = await make_user(client, "owner4@example.com")
     stranger = await make_user(client, "stranger@example.com")
-    space = await create_space(client, owner)
-    space_id = space["space_id"]
+    group = await create_group(client, owner)
+    group_id = group["group_id"]
 
     await client.post(
         "/api/v1/sync/push",
-        json={"entries": [_shared_entry("cid-private", space_id, _now_ms() - 10_000)]},
+        json={"entries": [_shared_entry("cid-private", group_id, _now_ms() - 10_000)]},
         headers=clean(owner),
     )
     await client.delete(
-        f"/api/v1/spaces/{space_id}/entries/{cid('cid-private')}?entry_type=clipboard",
+        f"/api/v1/groups/{group_id}/entries/{cid('cid-private')}?entry_type=clipboard",
         headers=clean(owner),
     )
 

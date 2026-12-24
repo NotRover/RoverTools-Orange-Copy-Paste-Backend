@@ -152,7 +152,7 @@ async def test_trace_shows_who_has_it_and_who_does_not(client, auth_headers, db)
 
 async def test_refusals_are_recorded_even_when_the_batch_is_undone(client, auth_headers):
     h = _h(auth_headers)
-    bad = _entry(space_ids=[str(uuid.uuid4())], trace_id=str(uuid.uuid4()))
+    bad = _entry(group_ids=[str(uuid.uuid4())], trace_id=str(uuid.uuid4()))
     assert (await client.post("/api/v1/sync/push", json={"entries": [_entry(), bad]}, headers=h)).status_code == 422
     actions = (await client.get("/api/v1/sync/actions", headers=h)).json()["actions"]
     assert {(a["result"], a["reason"]) for a in actions} == {("refused", "not_a_member")}

@@ -53,7 +53,7 @@ DECLARE
     revived boolean;
     based boolean;
     base_ts bigint;
-    spaces uuid[];
+    groups uuid[];
     added uuid[];
     dropped uuid[];
     v_blob text;
@@ -74,7 +74,7 @@ BEGIN
     PERFORM pg_advisory_xact_lock(24261, hashtext(p_user::text));
 
     -- Every row this batch touches, locked before the change clock is. Taking a row
-    -- lock while holding the clock could deadlock with a space owner removing the item.
+    -- lock while holding the clock could deadlock with a group owner removing the item.
     PERFORM 1 FROM sync_entries s
     WHERE s.user_id = p_user
       AND (s.client_id, s.entry_type) IN (
@@ -94,8 +94,8 @@ BEGIN
         v_blob := CASE WHEN is_delete THEN NULL ELSE e->>'blob_key' END;
         v_updated := (e->>'updated_at')::bigint;
         v_size := octet_length(e->>'encrypted_content') + COALESCE((e->>'blob_size')::bigint, 0);
-        SELECT COALESCE(array_agg(value::uuid), '{}') INTO spaces
-        FROM jsonb_array_elements_text(e->'space_ids');
+        SELECT COALESCE(array_agg(value::uuid), '{}') INTO groups
+        FROM jsonb_array_elements_text(e->'group_ids');
 
         SELECT * INTO cur FROM sync_entries
         WHERE user_id = p_user AND client_id = e->>'client_id' AND entry_type = e->>'entry_type';
@@ -109,14 +109,14 @@ BEGIN
         END IF;
 
         IF v_reason IS NULL THEN
-            -- Spaces this push puts the item *into*. In v2 a row's existing spaces are
+            -- Groups this push puts the item *into*. In v2 a row's existing groups are
             -- not checked again: the author may have left one, and must still be able to
-            -- delete the item. In v3 only a deletion may name a space the author left.
-            added := ARRAY(SELECT s FROM unnest(spaces) s
-                           WHERE NOT found_row OR s <> ALL (cur.space_ids));
+            -- delete the item. In v3 only a deletion may name a group the author left.
+            added := ARRAY(SELECT s FROM unnest(groups) s
+                           WHERE NOT found_row OR s <> ALL (cur.group_ids));
             IF EXISTS (
-                SELECT 1 FROM unnest(CASE WHEN is_v3 AND NOT is_delete THEN spaces ELSE added END) s WHERE NOT EXISTS (
-                    SELECT 1 FROM space_memberships m WHERE m.user_id = p_user AND m.space_id = s)
+                SELECT 1 FROM unnest(CASE WHEN is_v3 AND NOT is_delete THEN groups ELSE added END) s WHERE NOT EXISTS (
+                    SELECT 1 FROM group_memberships m WHERE m.user_id = p_user AND m.group_id = s)
             ) THEN
                 RAISE EXCEPTION 'sync_push:not_a_member';
             END IF;
@@ -127,15 +127,15 @@ BEGIN
                 RAISE EXCEPTION 'sync_push:invalid_blob';
             END IF;
             IF is_v3 THEN
-                -- A share made just before the Space Key changed. One already stored may
+                -- A share made just before the Group Key changed. One already stored may
                 -- keep its old key: it was right when it was made.
                 IF EXISTS (
                     SELECT 1 FROM jsonb_each_text(e->'shares') n
-                    JOIN spaces sp ON sp.id = n.key::uuid
+                    JOIN groups sp ON sp.id = n.key::uuid
                     WHERE sp.key_number <> (e->'share_keys'->>n.key)::integer
                       AND (NOT found_row OR cur.shares->>n.key IS DISTINCT FROM n.value)
                 ) THEN
-                    v_reason := 'stale_space_key';
+                    v_reason := 'stale_group_key';
                 END IF;
             END IF;
         END IF;
@@ -154,8 +154,8 @@ BEGIN
                         OR (cur.format = 2 AND cur.server_ts > base_ts)) THEN
                     v_reason := 'newer_version';
                 ELSIF cur.format = 3 AND EXISTS (
-                    SELECT 1 FROM unnest(cur.space_ids) s
-                    WHERE s <> ALL (spaces) AND NOT e->'removals' ? s::text
+                    SELECT 1 FROM unnest(cur.group_ids) s
+                    WHERE s <> ALL (groups) AND NOT e->'removals' ? s::text
                 ) THEN
                     RAISE EXCEPTION 'sync_push:unsigned_removal';
                 END IF;
@@ -179,17 +179,17 @@ BEGIN
         END IF;
 
         -- Two accounts holding one item id is only a problem where the copies would
-        -- meet: everybody in that space would see one of them replace the other.
+        -- meet: everybody in that group would see one of them replace the other.
         IF (v_reason IS NULL OR v_reason = 'account_full') AND cardinality(added) > 0 AND EXISTS (
             SELECT 1 FROM sync_entries s
             WHERE s.client_id = e->>'client_id' AND s.entry_type = e->>'entry_type'
-              AND s.user_id <> p_user AND s.space_ids && added
+              AND s.user_id <> p_user AND s.group_ids && added
         ) THEN
             v_reason := 'not_your_entry';
         END IF;
 
         IF v_reason IS NULL AND found_row THEN
-            dropped := ARRAY(SELECT s FROM unnest(cur.space_ids) s WHERE s <> ALL (spaces));
+            dropped := ARRAY(SELECT s FROM unnest(cur.group_ids) s WHERE s <> ALL (groups));
             v_id := cur.id;
             v_ts := next_change_ts();
             UPDATE sync_entries SET
@@ -204,7 +204,7 @@ BEGIN
                 pinned = (e->>'pinned')::boolean,
                 blob_key = v_blob,
                 blob_size = CASE WHEN is_delete THEN NULL ELSE (e->>'blob_size')::bigint END,
-                space_ids = spaces,
+                group_ids = groups,
                 trace_id = v_trace,
                 format = (e->>'format')::smallint,
                 version = COALESCE((e->>'version')::bigint, 0),
@@ -223,19 +223,19 @@ BEGIN
             IF cur.blob_key IS NOT NULL AND cur.blob_key IS DISTINCT FROM v_blob THEN
                 UPDATE blobs SET confirmed = false WHERE key = cur.blob_key AND user_id = p_user;
             END IF;
-            -- What a member who is offline now reads later: once the space id is off the
+            -- What a member who is offline now reads later: once the group id is off the
             -- row, a pull has nothing left to match.
             IF cardinality(dropped) > 0 THEN
-                INSERT INTO space_entry_removals
-                    (id, space_id, client_id, entry_type, author_id, removed_by, server_ts, removal)
+                INSERT INTO group_entry_removals
+                    (id, group_id, client_id, entry_type, author_id, removed_by, server_ts, removal)
                 SELECT gen_random_uuid(), s, e->>'client_id', e->>'entry_type', p_user, p_user, v_ts,
                        e->'removals'->>s::text
                 FROM unnest(dropped) s
-                ON CONFLICT (space_id, client_id, entry_type) DO UPDATE
+                ON CONFLICT (group_id, client_id, entry_type) DO UPDATE
                 SET author_id = EXCLUDED.author_id, removed_by = EXCLUDED.removed_by,
                     server_ts = EXCLUDED.server_ts, removal = EXCLUDED.removal;
                 INSERT INTO sync_actions (trace_id, at, user_id, device_id, action, item_id, entry_type,
-                                          space_ids, result, server_ts, size_bytes)
+                                          group_ids, result, server_ts, size_bytes)
                 VALUES (v_trace, now_ms, p_user, p_device, 'unshare', e->>'client_id', e->>'entry_type',
                         dropped, 'accepted', v_ts, 0);
             END IF;
@@ -245,7 +245,7 @@ BEGIN
             INSERT INTO sync_entries
                 (id, client_id, user_id, device_id, entry_type, kind, encrypted_content,
                  encrypted_metadata, wrapped_keys, created_at, updated_at, server_ts, deleted_at,
-                 pinned, blob_key, blob_size, space_ids, trace_id, format, version, record, shares)
+                 pinned, blob_key, blob_size, group_ids, trace_id, format, version, record, shares)
             VALUES
                 (v_id, e->>'client_id', p_user, p_device, e->>'entry_type', e->>'kind',
                  CASE WHEN is_delete THEN '' ELSE e->>'encrypted_content' END,
@@ -253,15 +253,15 @@ BEGIN
                  CASE WHEN is_delete THEN '{}' ELSE e->>'wrapped_keys' END,
                  (e->>'created_at')::bigint, v_updated, v_ts, (e->>'deleted_at')::bigint,
                  (e->>'pinned')::boolean, v_blob,
-                 CASE WHEN is_delete THEN NULL ELSE (e->>'blob_size')::bigint END, spaces, v_trace,
+                 CASE WHEN is_delete THEN NULL ELSE (e->>'blob_size')::bigint END, groups, v_trace,
                  (e->>'format')::smallint, COALESCE((e->>'version')::bigint, 0), e->>'record', e->'shares');
             IF is_delete THEN dead := dead + 1; ELSE live := live + 1; END IF;
         END IF;
 
         INSERT INTO sync_actions (trace_id, at, user_id, device_id, action, item_id, entry_type,
-                                  space_ids, result, reason, server_ts, size_bytes, ms)
+                                  group_ids, result, reason, server_ts, size_bytes, ms)
         VALUES (v_trace, now_ms, p_user, p_device, CASE WHEN is_delete THEN 'delete' ELSE 'save' END,
-                e->>'client_id', e->>'entry_type', spaces,
+                e->>'client_id', e->>'entry_type', groups,
                 CASE WHEN v_reason IS NULL THEN 'accepted' ELSE 'refused' END, v_reason, v_ts,
                 LEAST(v_size, 2147483647), (e->>'ms')::integer);
 
@@ -285,7 +285,7 @@ INSERT INTO sync_clock (id, last)
 SELECT 1, GREATEST(
     (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
     COALESCE((SELECT max(server_ts) FROM sync_entries), 0),
-    COALESCE((SELECT max(server_ts) FROM space_entry_removals), 0))
+    COALESCE((SELECT max(server_ts) FROM group_entry_removals), 0))
 ON CONFLICT (id) DO NOTHING
 """
 
