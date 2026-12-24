@@ -11,6 +11,7 @@ from slowapi.middleware import SlowAPIMiddleware
 from src import background, realtime, operating_settings
 from src.sync import sql as _sync_sql  # noqa: F401 - registers the functions for create_all
 from src.api.v1 import router as v1_router
+from src.admin import host
 from src.admin.router import discovery_router, probe_router
 from src.config import settings
 from src.limiter import limiter
@@ -18,7 +19,7 @@ from src.logs import setup_logging
 from src.middleware import BodySizeLimitMiddleware, RequestLogMiddleware, SecurityHeadersMiddleware
 from src.redis_client import close_redis_pool, get_redis_pool
 from src.tracing import service as tracing
-from src.web.router import router as web_router
+from src.web.router import dashboard, router as web_router
 from src.version import SERVICE_VERSION
 
 
@@ -58,11 +59,12 @@ async def lifespan(app: FastAPI):
     maintenance_task = asyncio.create_task(background.run_maintenance(stop))
     trace_task = asyncio.create_task(tracing.run_flusher(stop))
     config_task = asyncio.create_task(operating_settings.run_refresher(stop))
+    sampler_task = asyncio.create_task(host.run_sampler(stop))
     try:
         yield
     finally:
         stop.set()
-        for task in (pubsub_task, maintenance_task, trace_task, config_task):
+        for task in (pubsub_task, maintenance_task, trace_task, config_task, sampler_task):
             task.cancel()
             try:
                 await task
@@ -131,6 +133,8 @@ app.include_router(realtime.router)
 
 # ── Human-facing pages (unversioned: people paste these links) ──────────────────
 app.include_router(web_router)
+# Under /internal, so whatever keeps the admin API off the internet keeps this off it too.
+app.mount("/internal/dashboard", dashboard)
 
 # ── Internal: unversioned probes ──────────────────────────
 app.include_router(probe_router)

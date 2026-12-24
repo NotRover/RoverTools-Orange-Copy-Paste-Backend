@@ -2,8 +2,8 @@
 sync health are in `panel_v1.py`; stats, email and announcements are here.
 
 `access.py` decides who gets in. Every route is rate limited per client IP, and ten failed
-attempts from one IP lock it out for 15 minutes. Caddy also refuses `/internal/*` from the
-internet except `/internal/healthz`, so in production these are reached from the box only.
+attempts from one IP lock it out for 15 minutes. In production Caddy lets these through only
+for the dashboard's Cloudflare tunnel, and without `X-Admin-Key`.
 """
 
 import logging
@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.admin import panel_v1, service
 from src.admin.access import require
 from src.announcements import router_v1 as announcements_router
-from src.announcements.schemas_v1 import AnnouncementCreateResponse
+from src.announcements.schemas_v1 import AnnouncementCreateResponse, SentAnnouncement
 from src.admin.schemas_v1 import (
     EmailConfigResponse,
     EmailTestRequest,
@@ -86,6 +86,14 @@ async def email_test(body: EmailTestRequest) -> EmailTestResponse:
 # domain; only the mounting is here, because posting an announcement is an admin
 # act and belongs behind the admin key.
 
+router.add_api_route(
+    "/admin/announcements",
+    announcements_router.list_sent,
+    methods=["GET"],
+    response_model=list[SentAnnouncement],
+    dependencies=[Depends(require("view"))],
+    tags=["admin"],
+)
 router.add_api_route(
     "/admin/announcements",
     announcements_router.create_announcement,

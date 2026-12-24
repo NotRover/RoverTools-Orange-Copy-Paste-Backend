@@ -53,7 +53,7 @@ real secret ever lands here, rotate it; editing it out is not enough.
 | Hostname | `your-vps-hostname` |
 | IPv4 | `203.0.113.10` |
 | IPv6 | `2001:db8::1` |
-| Domain | `api.example.com` (FreeDNS) -> `203.0.113.10`; status at `status.example.com` |
+| Domain | `api.example.com` (Cloudflare DNS, not proxied) -> `203.0.113.10`; the dashboard is on a Cloudflare hostname (section 12) |
 | OS | Ubuntu 26.04 LTS (resolute) |
 | Size | 2 vCPU - 3.7 GiB RAM - 38 GB disk, plus a 2 GB swap file (section 5.9) |
 | Timezone | UTC |
@@ -284,7 +284,7 @@ a rebuild is one list rather than a hunt. Nothing here is optional except where 
 | 5 | Brute-force protection + unattended upgrades | 5.4 |
 | 6 | Docker, and the user that runs the deploy | 5.5 |
 | 7 | Read-only pull token for the repo (HTTPS) | 5.6 |
-| 8 | DNS: both hostnames, before first deploy | 5.7 |
+| 8 | DNS: every name in `caddy/Caddyfile`, before first deploy | 5.7 |
 | 9 | Persistent, capped journal for container logs | 5.8 |
 | 10 | Swap file (2 GB, `nofail`, swappiness 10) | 5.9 |
 | 11 | Supabase and R2 (external, unchanged by a rebuild) | 7 |
@@ -292,12 +292,11 @@ a rebuild is one list rather than a hunt. Nothing here is optional except where 
 | 13 | Clone, systemd deploy timer, first deploy | 9 |
 | 14 | Apply migrations deliberately - the deploy never does | 8 |
 | 15 | Verify: TLS, healthz body, `via: 1.1 Caddy` | 10 |
-| 16 | Metrics auth hash + Discord webhook into `.env` | 12 |
+| 16 | Dashboard settings + Discord webhook into `.env`, first admin | 12 |
 | 17 | Point the desktop app at it | 11 |
 
-Steps 1-10 build the box; 11-17 put the backend on it. The monitoring stack needs no manual
-setup beyond step 16. Netdata's collector and notification config live in `netdata/conf/`
-in the repo, and the deploy installs them, so a rebuilt box arrives already watching itself.
+Steps 1-10 build the box; 11-17 put the backend on it. Monitoring needs no manual setup
+beyond step 16: the dashboard and the alarms ship with the code.
 
 ### 5.0 First access (OVH)
 
@@ -480,19 +479,25 @@ The token is embedded in the `origin` remote URL on the box (section 9), so it l
 **Historical:** an earlier design added a separate `deploy` user. Section 4 says how to
 remove it from a box provisioned under that design.
 
-### 5.7 Domain (FreeDNS)
+### 5.7 Domain
 
-Caddy gets its TLS cert for this name. At `freedns.afraid.org`, add an **A** record for a
-subdomain pointing at the box's IPv4. The API is `api.example.com` -> `203.0.113.10`,
-and the status dashboard is `status.example.com` -> the same box.
+Caddy gets a TLS cert for every name in `caddy/Caddyfile`, so each one needs an **A** record
+pointing at the box's IPv4 before it is deployed. The API is `api.example.com` ->
+`203.0.113.10`. In Cloudflare DNS, set the record to **DNS only**: a proxied record puts
+Cloudflare between Caddy and the app (section 14). The admin dashboard needs no record here;
+Cloudflare makes its own (section 12).
 
 **Verify:** `nslookup api.example.com 8.8.8.8` returns `203.0.113.10`.
 
-**What bit us:** the first record pointed at the wrong IP; fix the A record's destination in
-the FreeDNS panel. DNS caches negative answers. A resolver queried too early can hold a
-stale "no such name" for a while; Cloudflare's `1.1.1.1` did this. Check on the
+**What bit us:** the first record pointed at the wrong IP; fix the A record's destination
+where the DNS is hosted. DNS caches negative answers. A resolver queried too early can hold
+a stale "no such name" for a while; Cloudflare's `1.1.1.1` did this. Check on the
 authoritative nameserver or `8.8.8.8`. This is harmless for TLS: Let's Encrypt validates
 from its own resolvers, not a public cache.
+
+**To change the name,** serve both. Add the new one beside the old in the Caddyfile and set
+`PUBLIC_BASE_URL` to it. Then ship an app with the new address, and drop the old name once
+`min_app_version` is above the last app that has it built in.
 
 ### 5.8 Persistent, capped journal for container logs
 
@@ -564,7 +569,7 @@ echo 'vm.swappiness=10' | sudo tee /etc/sysctl.d/99-swappiness.conf
 sudo sysctl --system | grep -i swappiness
 ```
 
-Swap in use is a **signal, not a solution**. If Netdata shows swap consistently occupied,
+Swap in use is a **signal, not a solution**. If the dashboard shows swap consistently occupied,
 something is growing. Find it rather than adding more swap.
 
 Redis is **not** installed on the host; it ships as a compose service (section 9). The box
@@ -616,7 +621,7 @@ Create a project, then collect these values.
 | Connection string (URI) | Settings -> Database | `DATABASE_URL` |
 | Project URL | Settings -> API Keys | `SUPABASE_URL` |
 | Secret key (`sb_secret_...`) | Settings -> API Keys | `SUPABASE_SERVICE_ROLE_KEY` |
-| Publishable (anon) key | Settings -> API Keys | `SUPABASE_ANON_KEY` *(optional, public)* |
+| Publishable (anon) key | Settings -> API Keys | `SUPABASE_ANON_KEY` *(public; the dashboard needs it to sign in)* |
 | Legacy JWT secret | Settings -> JWT Keys | `SUPABASE_JWT_SECRET` *(usually blank - see below)* |
 
 **Direct host vs pooler.** Supabase's direct host (`db.<ref>.supabase.co`) resolves to
@@ -716,7 +721,7 @@ the revision afterwards and fails if the database did not move.
 was not.
 
 To see which revision the database is on, run the workflow with `action=current`. It
-changes nothing. The last recorded upgrade was to `0020`, on 2026-09-26. A revision added after
+changes nothing. The last recorded upgrade was to `0025`, on 2026-12-23. A revision added after
 that has not reached the database until someone applies it.
 
 ### Migrations 0022 to 0025: apply before you deploy
@@ -895,25 +900,26 @@ script), not proxy tuning.
                          (TLS,       |  \------> Cloudflare R2 (blobs)      [external]
                           WS proxy)  |
                                      \--------> redis  (pub/sub + presence) [in-compose]
-                                 \
-                                  \----------> netdata (metrics dashboard)  [in-compose]
+                                     \--------> dockerproxy (read-only)     [in-compose]
 
    api.example.com   -> api
-   status.example.com -> netdata (basic auth)
+   admin.example.com -> Cloudflare Access -> cloudflared -> Caddy :8081 -> api (dashboard only)
 ```
 
 - **Caddy** - the only container with published ports (80/443). It provides automatic TLS,
-  proxies WebSockets with no extra config and serves both hostnames. A deploy never
+  proxies WebSockets with no extra config. It also serves the dashboard on port 8081, which
+  is not published. A deploy never
   recreates it.
 - **api** - built locally from the `Dockerfile`, with **no** host port. Only Caddy reaches it
   over the compose network. One replica; a deploy recreates it.
 - **redis** - internal network, **no published port**, `requirepass`, persistence off. An
   `api` deploy does not recreate it, so presence is not needlessly flushed.
-- **netdata** - metrics agent, **no** host port, behind Caddy basic auth. It reads the host
-  read-only (`/proc`, `/sys`, `/var/log` and a few files under `/etc`; section 12). It gets
-  container names from **dockerproxy**, a read-only allowlisted Docker socket proxy that is
-  not web-facing. It watches the stack from inside it, which is why an external check still
-  matters (section 12).
+- **cloudflared** - the Cloudflare tunnel the dashboard is reached through. It connects out,
+  **no published port**, and shares a network with Caddy only.
+- **dockerproxy** - a read-only Docker socket proxy, internal network, **no published
+  port**. The API asks it for the container and image lists on the dashboard. It answers
+  `GET` on those two and refuses every `POST`. A `GET` can still read a container's
+  environment, so whoever takes over the API or Redis container can read the secrets in it.
 
 ### The files (backend repo)
 
@@ -926,9 +932,9 @@ All under `orange-copy-paste-clipboard-backend/`. Read them for detail; the non-
   That makes it the right liveness signal for a swap. `.dockerignore` keeps
   `.git`/`.venv`/tests/docs out of the build context.
 - **`docker-compose.prod.yml`** - `caddy` (published 80/443), `api` (`build: .`, tagged
-  `${IMAGE}`, no host port), `redis`, `netdata` and `dockerproxy` (no host ports). The dev
+  `${IMAGE}`, no host port), `redis`, `cloudflared` and `dockerproxy` (no host ports). The dev
   `docker-compose.yml` is separate.
-- **`caddy/Caddyfile`** - `api.example.com` and the status site, auto TLS. The `dynamic a`
+- **`caddy/Caddyfile`** - `api.example.com` with auto TLS, and the dashboard for the tunnel. The `dynamic a`
   upstream (via Docker DNS `127.0.0.11`) re-resolves `api` per request. After a recreate,
   Caddy finds the new container's IP instead of caching the dead one. It has no retry
   directives; "What zero downtime means here" says why they do not help with one container.
@@ -942,10 +948,8 @@ All under `orange-copy-paste-clipboard-backend/`. Read them for detail; the non-
   It **reports on itself to Discord**: green on a deploy, red on any non-zero exit through
   an `EXIT` trap (section 12). It keeps the last 5 tagged images for rollback.
 - **`deploy/rovertools-deploy.{service,timer}`** - the systemd units that poll ~every 90s.
-- **`netdata/conf/**`** - Netdata config, mirroring `/etc/netdata/`: agent settings and the
-  noise trim in `netdata.conf`, collector jobs in `go.d/`, notifications in
-  `health_alarm_notify.conf`. `deploy.sh` installs it into the `netdataconfig` volume
-  instead of bind-mounting it (section 12), so it still ships from git.
+- **`deploy/alarms.py`** - the checks that post to Discord. `deploy.sh` runs it at the start
+  of every poll (section 12).
 
 **Why the Redis flags** (`--save "" --appendonly no --requirepass --maxmemory 256mb
 --maxmemory-policy volatile-ttl`):
@@ -1009,8 +1013,8 @@ from `.env.example`:
 - `REDIS_URL` = `redis://:<password>@redis:6379/0`; `REDIS_PASSWORD` also set for the redis
   service's `--requirepass`.
 - `SUPABASE_URL`, `SUPABASE_JWT_AUDIENCE`, (`SUPABASE_JWT_SECRET` only for a pre-2025-10
-  project), `SUPABASE_SERVICE_ROLE_KEY`, and optionally `SUPABASE_ANON_KEY` (public; the
-  desktop app reads it from `/.well-known/orange-copy-paste.json`).
+  project), `SUPABASE_SERVICE_ROLE_KEY`, and `SUPABASE_ANON_KEY` (public; the dashboard
+  signs in with it, and self-hosted apps read it from `/.well-known/orange-copy-paste.json`).
 - `S3_ENDPOINT_URL`, `S3_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`.
 - `BREVO_API_KEY`, `EMAIL_FROM` (or the SMTP set).
 - `ADMIN_API_KEY`.
@@ -1018,14 +1022,14 @@ from `.env.example`:
   never switches on development behaviour.
 - `DATABASE_URL`, `REDIS_URL`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` have no
   default: the API refuses to start without them.
-- `METRICS_AUTH_USER`, `METRICS_AUTH_HASH` - read by **Caddy**, never by the app. Basic auth
-  for the Netdata dashboard (section 12). Caddy refuses to start without the hash, on purpose.
-- `METRICS_ALLOW_CIDR` - read by **Caddy**. Optional source allow-list for the status site
+- `ADMIN_EMAILS` - Google account emails that may sign in as admins. Empty lets nobody in
   (section 12).
-- `ALERT_DISCORD_WEBHOOK` - read by Netdata and `deploy.sh`. Optional; unset means no
-  Discord messages (section 12).
+- `CLOUDFLARE_TUNNEL_TOKEN` - read by **cloudflared**, never by the app. Anyone holding it can
+  run the dashboard's tunnel, so treat it as a password (section 12).
+- `ALERT_DISCORD_WEBHOOK` - read by `deploy/alarms.py` and `deploy.sh`. Optional; unset
+  means no Discord messages (section 12).
 - **`PUBLIC_BASE_URL=https://api.example.com`** - the base of every user-facing link
-  (invites, password-reset redirect). `APP_CORS_ORIGINS` already lists the Tauri client
+  (invites, password-reset redirect), and the address the alarms check. `APP_CORS_ORIGINS` already lists the Tauri client
   origins and does not change.
 
 `FORWARDED_ALLOW_IPS` is **not** in `.env`. `docker-compose.prod.yml` sets it to Caddy's
@@ -1115,179 +1119,87 @@ the app's origin (`tauri://localhost` by default).
 
 ## 12. Ongoing operations
 
-**Monitoring (Netdata).** Netdata runs as the `netdata` service in the prod stack. Caddy
-publishes it at `https://status.example.com` behind basic auth, and its metrics database
-lives in the `netdatalib` volume. It replaced Uptime Kuma, which answered "is it up" and
-nothing else. As configured here, it charts CPU, memory, disk space and IO, network, and
-per-container CPU/memory/IO for every service in the stack. It samples every second, and
-its stock alarms cover the things that matter.
+**The admin dashboard** is at `https://admin.example.com`. It shows users, plans, settings,
+the sync log, admins, the audit log, email, the server's CPU, memory and disk for the last
+24 hours, and the containers and images. The API serves it, so when the API is down the
+dashboard is too, and the alarms below are what tells you.
 
-**Host access is narrowed.** The container mounts `/proc`, `/sys`, `/etc/os-release`,
-`/etc/passwd`, `/etc/group`, `/etc/localtime` and `/var/log`, read-only, and not the whole
-host filesystem. It runs with `SYS_PTRACE` only, without `SYS_ADMIN` or
-`apparmor:unconfined`. Two things those used to buy are expected to go: per-mount
-disk-space charts for host filesystems (the old `/host/root` mount), and mapping container
-network interfaces to container names.
+The box does not publish it. A Cloudflare tunnel is the only way in, and Cloudflare Access
+asks for a login before any request reaches the box. The API then checks all of this on every
+request, so a mistake in Cloudflare does not open the dashboard:
 
-To check what the narrowing cost:
+1. The sign-in came from Google, for an email in `ADMIN_EMAILS`. No password is accepted.
+2. A code from an authenticator app was entered in the last 12 hours.
+3. The account has a role, which says what it may do.
 
-1. After the first deploy with this change, open the dashboard. The root filesystem should
-   still have a disk-space chart and alarm.
-2. If it does not, and you want the disk-full alarm back, re-add
-   `- /:/host/root:ro,rslave` to the `netdata` volumes in `docker-compose.prod.yml`.
-   **Warning:** that mount gives the agent read access to every file on the box, `.env`
-   included.
+Ten refused tries lock an address out for 15 minutes. Caddy removes the shared admin key, so
+that key only works on the box. Turn on two-step verification for that Google account too.
 
-**Make yourself an admin.** The admin API answers named admins who signed in with two
-factors. Turn on two-factor for your account in Supabase first. Then, on the box, with your
-Supabase user id:
+**Put the dashboard behind Cloudflare.** Any domain on your Cloudflare account works. The API
+keeps its own address and does not go through Cloudflare. Do this in order: a route made
+before its Access application is open to everyone until you add one.
+
+1. In the Cloudflare dashboard, open **Zero Trust > Integrations > Identity providers** and
+   add **One-time PIN**. It emails a code to allowed addresses only.
+2. In **Zero Trust > Access controls > Applications**, create a **Self-hosted and private**
+   application for the public hostname `admin.example.com`.
+3. Give it one policy: action **Allow**, include **Emails**, and your address. Do not use
+   **Login Methods** as the rule, because that lets in anyone who can receive a code.
+4. In **Networking > Tunnels**, create a tunnel. Copy only the token from the install command
+   it shows, and add it on the box:
+
+   ```bash
+   cd ~/app
+   read -rsp 'Tunnel token: ' TOKEN && echo "CLOUDFLARE_TUNNEL_TOKEN=$TOKEN" >> .env; unset TOKEN
+   ./deploy/deploy.sh --force
+   ```
+
+5. On the tunnel's **Routes** tab, add a **Published application** with the same hostname and
+   the service URL `http://caddy:8081`. In its settings, turn on **Protect with Access**, so
+   the tunnel refuses anything that did not pass Access.
+6. Open `https://admin.example.com` in a private window. Cloudflare's login must appear, not
+   the dashboard's. If the dashboard appears, delete the route and check steps 2 and 3.
+
+**Make yourself an admin.**
+
+1. In Supabase, under **Authentication**, check that Google sign-in and authenticator app
+   (TOTP) sign-in are on.
+2. In the redirect URLs there, add `https://admin.example.com/internal/dashboard/`. Without
+   it, Google sends you to the wrong page after you sign in.
+3. On the box, add your email and Supabase's publishable key (section 7a). Without the key
+   the dashboard cannot start a sign-in:
+
+   ```bash
+   cd ~/app
+   echo 'ADMIN_EMAILS=you@example.com' >> .env
+   echo 'SUPABASE_ANON_KEY=<the publishable key>' >> .env
+   ./deploy/deploy.sh --force
+   ```
+
+4. Open the dashboard, sign in with Google and scan the code with your authenticator app.
+5. The page says the account is not an admin yet and shows a command with your account id.
+   Run it on the box, then press **Check again**:
+
+   ```bash
+   docker compose -f docker-compose.prod.yml exec api python -m src.admin.grant <account-id> operate "Your Name"
+   ```
+
+From then on `X-Admin-Key` can only read. Add later admins on the **Admins** screen, after
+adding their email to `ADMIN_EMAILS`. Roles and routes:
+[`architecture.md` section 5.7](architecture.md#57-internal-routes).
+
+**Check the server figures once.** They are read from inside the API container. These two
+commands should show the same size and use:
 
 ```bash
 cd ~/app
-docker compose -f docker-compose.prod.yml exec api python -m src.admin.grant <user-id> operate "Your Name"
+df -h /
+docker compose -f docker-compose.prod.yml exec api df -h /
 ```
-
-From then on `X-Admin-Key` can only read. Later admins are added through the API. Roles and
-routes: [`architecture.md` section 5.7](architecture.md#57-internal-routes).
 
 **Change a setting without a deploy.** Limits, rates and switches are operating settings.
-List them with `GET /internal/v1/admin/settings` and change one with `PUT`. A setting that
+Change them on the dashboard's **Settings** screen. A setting that
 is also in `.env` is locked to that value; remove the line and redeploy to unlock it.
-
-**Restrict who can reach it.** `METRICS_ALLOW_CIDR` in `.env` is a space-separated list of
-source ranges that Caddy lets through to the status site. Everyone else gets 403 before
-basic auth. Unset, it allows everyone. To limit it to your own address:
-
-```bash
-cd ~/app
-echo 'METRICS_ALLOW_CIDR=203.0.113.7/32 2001:db8::/64' >> .env
-./deploy/deploy.sh --force
-```
-
-**Basic auth is not optional.** The agent dashboard has no login of its own and reports
-processes, listening ports, disk layout and container internals. Published bare, it is a free
-reconnaissance page for the box. Generate the hash on the box and put it in `.env`; nobody
-but you needs to see the password:
-
-```bash
-docker run --rm -it caddy:2-alpine caddy hash-password
-```
-
-It prompts, so the password never reaches your shell history. It runs a throwaway container
-rather than `exec`-ing into the running one, on purpose. The compose file requires
-`METRICS_AUTH_HASH`, so while it is unset **every** compose command fails, and there is no
-`caddy` container to exec into. Paste the whole `$2a$...` string:
-
-```bash
-cd ~/app
-printf 'METRICS_AUTH_USER=admin
-METRICS_AUTH_HASH=<paste the hash, every $ doubled>
-' >> .env
-./deploy/deploy.sh --force
-```
-
-**Double every `$` in the hash.** Compose interpolates values it reads out of `.env`, so a
-bcrypt hash pasted raw is read as three variable references and arrives **blank**:
-
-```
-METRICS_AUTH_HASH=$2a$14$K3q...      # WRONG - $2a, $14, $K3q... all expand to nothing
-METRICS_AUTH_HASH=$$2a$$14$$K3q...   # right
-```
-
-A blank hash fails closed: Caddy answers 401 to everyone, including you. From the outside
-that looks exactly like working auth. Prove the value arrived instead of assuming it:
-
-```bash
-cd ~/app
-docker compose -f docker-compose.prod.yml exec caddy printenv METRICS_AUTH_HASH
-```
-
-That must print the whole `$2a$14$...` string with single `$`. If it prints nothing, the
-escaping is wrong. Then prove it end to end with **both** lines, because a blank hash also
-produces a 401 on its own:
-
-```bash
-curl -s -o /dev/null -w 'no-auth %{http_code} (expect 401)
-' https://status.example.com
-curl -s -o /dev/null -u admin -w 'with-auth %{http_code} (expect 200)
-' https://status.example.com
-```
-
-Caddy also **refuses to start** if `METRICS_AUTH_HASH` is unset entirely. That is
-deliberate: a missing password should give a site that does not come up, not one that comes
-up unprotected.
-
-**What it watches beyond the machine.** The repo adds two checks to the stock config:
-
-| Check | Where | Why it is not the default |
-|---|---|---|
-| `api_direct` -> `http://api:8000/internal/healthz` | `netdata/conf/go.d/httpcheck.conf` | Matches the **body** for `"status":"ok"` |
-| `api_public` -> `https://api.example.com/internal/healthz` | same | Same match, through Caddy and TLS |
-
-Neither is bind-mounted. Netdata's entrypoint copies stock config into `/etc/netdata` on
-every start, so a read-only mount anywhere under that path makes the copy fail and the
-container crash-loop. `deploy.sh` installs these files into the `netdataconfig` volume
-instead, and restarts Netdata only when their content changed. They ship from git with the
-code, with no step you have to remember.
-
-The body match is the whole point. `/internal/healthz` returns **200 even when degraded**.
-A dead Postgres or Redis shows only in the body (`src/admin/router.py`), so a status-code
-check would stay green straight through a database outage. The pair of jobs localises a
-fault: public failing while direct passes means Caddy, TLS or DNS. Both failing means the
-app, Postgres or Redis.
-
-**The dashboard is trimmed, on purpose.** Netdata's defaults collect everything a machine
-*could* have. On a small VPS that buries the charts that matter under hardware we do not
-own and kernel counters nobody will act on. `netdata/conf/netdata.conf` switches these off:
-
-- **`apps = no`, the biggest cut by far.** apps.plugin charts every application, user and
-  user group separately: 644 + 168 + 154 + 46 charts here. That was roughly 90% of what
-  survived the other cuts, and it answers nothing the per-container charts do not.
-  `htop` and `docker stats` cover per-process detail, and both are already on the box.
-- **`netdata pulse = no`, the second.** Before v2 this key was `netdata monitoring`. It
-  covers the agent's charts about *itself*: dbengine compression ratio, database pages,
-  worker thread timings, query latency. That is the whole "Netdata Monitoring" menu, and
-  it answers questions about the monitoring tool, not the box.
-- **Per-systemd-service cgroup charts** (22 units, 7 charts each), via
-  `cgroups to match as systemd services = !*`. That key governs them in Netdata v2, which
-  removed the old `enable systemd services` switch. These were cgroup resource charts, not
-  unit state. Unit state is a separate plugin, `systemd-units`, also switched off here (see
-  the gaps below).
-- **Anomaly detection.** A model per dimension costs real CPU and memory here, and
-  produces a second thing to interpret, not an answer.
-- **Kernel and hardware detail:** pressure stall, interrupts and softirqs, deep TCP kernel
-  counters (out-of-order segments, SYN cookies, ECN), IPv6/SCTP/NFS stacks, network flows,
-  debugfs, statsd, ZFS, Btrfs, software RAID, batteries, ECC, Infiniband, NUMA, entropy
-  and SysV IPC.
-- **Network interfaces** are filtered to the real uplink. Docker gives every compose
-  network a bridge and every container a veth. Each would otherwise become a menu entry
-  named after a hash. **Disks** drop loopback, ramdisk and device-mapper entries.
-
-What is deliberately kept is the list you would want during an incident: CPU, RAM and
-swap, disk space and IO, network throughput, per-container CPU/memory/IO for all five
-services, and the two API health checks.
-
-**Check a config key before trusting it.** The agent does not fail on a key it does not
-recognise, but it usually **says so** in the config it serves back at `/netdata.conf`:
-
-- An unknown key is marked `found in the config file, but is not used`.
-- A renamed key is annotated `migrated from`.
-- **`[plugins]` is the exception, and it is a trap.** That section takes an arbitrary
-  plugin name as a key, so a misspelled plugin is accepted in silence and does nothing.
-  Never write a plugin name from memory; read it off the `plugin=` field of the charts you
-  want gone:
-
-```bash
-cd ~/app
-docker compose -f docker-compose.prod.yml exec -T netdata curl -s 'localhost:19999/api/v1/charts' | python3 -c "import json,sys; d=json.load(sys.stdin)['charts']; s={}; [s.__setitem__((c.get('plugin'),c.get('module')), s.get((c.get('plugin'),c.get('module')),0)+1) for c in d.values()]; [print('%4d  %-22s %s' % (n,p,m)) for (p,m),n in sorted(s.items(), key=lambda x:-x[1])]"
-```
-
-Then check both the count and the served config:
-
-```bash
-cd ~/app
-docker compose -f docker-compose.prod.yml exec -T netdata curl -s 'localhost:19999/api/v1/charts' | grep -o '"id":"' | wc -l
-```
 
 **The deploy reports on itself.** A pipeline that stops working is silent by nature: the
 timer fires, the script fails early, the old containers keep serving, and nothing looks
@@ -1297,9 +1209,9 @@ to say. The ~90s no-op polls are silent:
 
 | When | Message |
 |------|---------|
-| A commit deployed | Green **Deployed `rovertools-api:<sha>`**, with the commit subjects that shipped (up to 8, then a count), the commit range, files changed, wall-clock duration, and whether Caddy reloaded and how many Netdata config files were installed |
+| A commit deployed | Green **Deployed `rovertools-api:<sha>`**, with the commit subjects that shipped (up to 8, then a count), the commit range, files changed, wall-clock duration, and whether Caddy reloaded |
 | The range shipped a migration | The same, **amber**, with a `MIGRATIONS` field naming how many revision files arrived. A deploy never runs Alembic, so the database is now behind the code and the symptom is a live route 500ing on a missing relation |
-| Any non-zero exit | Red **Deploy FAILED on `<host>`**, naming the **stage** it died in (`git fetch`, `signature check`, `git reset`, `docker build`, `container rollout`, `caddy reload`, `netdata config`), the exit code, the commit, and the `journalctl` line to run |
+| Any non-zero exit | Red **Deploy FAILED on `<host>`**, naming the **stage** it died in (`git fetch`, `signature check`, `git reset`, `docker build`, `container rollout`, `caddy reload`), the exit code, the commit, and the `journalctl` line to run |
 
 How the reporter is built, and why:
 
@@ -1316,28 +1228,30 @@ How the reporter is built, and why:
   failed `git fetch`, a broken build, a container that will not come up. It is not limited
   to the errors someone thought to handle. It does not fire on the self-re-exec, because
   `exec` replaces the process image without running traps.
-- **It is deliberately independent of Netdata.** `rovertools-deploy.service` is a oneshot
-  that is inactive between runs. Inferring "the pipeline is healthy" from a unit that is
-  *supposed* to be idle most of the time is the kind of indirect guarantee that failed us
-  twice. The thing doing the work reports on the work.
 - **A broken notifier never breaks a deploy.** The webhook is read from `.env`, and a
   failed post is non-fatal.
 
-**Notifications.** Alarms reach Discord through a **custom sender** defined in
-`netdata/conf/health_alarm_notify.conf` in the repo. Two decisions worth knowing:
+**Alarms.** `deploy/alarms.py` runs at the start of every poll, about every 90 seconds. It
+runs on the box and not in the API, so it still works when the API does not. Each problem is
+posted once, and once more when it is over:
 
-- **Not email.** `SEND_EMAIL="NO"`. OVH filters outbound SMTP, so any mail-based alert
-  fails silently. The same filter is why the app sends through Brevo's HTTPS API (section
-  13).
-- **Not the stock Discord sender.** `SEND_DISCORD="NO"` and `SEND_CUSTOM="YES"`. The stock
-  sender works, but its message is a wall of italic prose. The custom sender posts a
-  colour-coded embed (red critical, amber warning, green recovered), with the value, chart
-  and previous state as separate fields. The embed colour carries severity, so the text
-  stays plain ASCII and reads on a phone. Enable only one of the two senders, or every
-  alarm arrives twice.
+| You get pinged when | Colour |
+|---|---|
+| Disk, memory or swap reaches 80%, then 90% | Amber, then red |
+| The 15-minute load reaches 200% of the cores, then 400% | Amber, then red |
+| A container is missing, stopped or unhealthy, twice in a row | Red |
+| Docker had to start a container again | Amber |
+| `PUBLIC_BASE_URL` does not answer, or its health body is not `ok`, twice in a row | Red |
+| `PUBLIC_BASE_URL` is not set, so that check cannot run | Amber |
+| A check itself breaks | Red |
+| Any of these is over | Green |
+| A commit deployed, or a deploy failed | Green or red, from `deploy.sh` |
 
-The config is a **minimal override**. `alarm-notify.sh` sources the stock file first and
-this one second, so anything not named here keeps its stock behaviour.
+A percentage alarm is over once the number is more than 5 points under its limit. What is
+already posted is kept in `~/.local/state/rovertools-alarms.json`.
+
+Alarms go to Discord and not to email, because OVH filters outbound SMTP and a mail alert
+would fail silently.
 
 **The webhook is the only part not in git.** Create it in Discord (Server Settings ->
 Integrations -> Webhooks -> pick a channel -> Copy Webhook URL), then:
@@ -1348,46 +1262,21 @@ echo 'ALERT_DISCORD_WEBHOOK=<paste the webhook URL>' >> .env
 ./deploy/deploy.sh --force
 ```
 
-`docker-compose.prod.yml` passes it to the container, and the sender reads it. `deploy.sh`
-reads the same line from `.env`. The name matters: the stock notify config assigns
-`DISCORD_WEBHOOK_URL=""` before ours is sourced, so reusing that name would shadow the
-value with an empty string.
-
-**Test it, do not assume it.** Netdata ships a test path that fires all three states:
+Then send a test message and check that it arrives:
 
 ```bash
-cd ~/app
-docker compose -f docker-compose.prod.yml exec -T netdata bash -c '/usr/libexec/netdata/plugins.d/alarm-notify.sh test'
+cd ~/app/deploy
+python3 -c "import alarms; alarms.post(alarms.env('ALERT_DISCORD_WEBHOOK'), alarms.GREEN, 'Test message')"
 ```
 
-Three messages should arrive: warning, critical, recovered. If none do, that command's
-output says why. Read it rather than inferring success from silence.
+**What no alarm covers:**
 
-**What reaches you, and what does not.** The whole point of the setup, in one table:
-
-| You get pinged when | From | Colour |
-|---|---|---|
-| A commit deployed | `deploy.sh` | Green |
-| A deploy failed, for any reason | `deploy.sh` exit trap | Red |
-| The API stops answering, or answers 200 with a degraded body | Netdata `httpcheck` | Red |
-| Public URL fails while the container is fine (Caddy, TLS, DNS) | `api_public` fails, `api_direct` passes | Red |
-| A container is killed, restarts, or eats CPU/memory | Netdata cgroup alarms | Amber then red |
-| Disk fills, RAM or swap runs out, load spikes | Netdata system alarms | Amber then red |
-| Any of the above recovers | Netdata | Green |
-
-Nothing pings you for a routine ~90s poll that found no new commit, and nothing pings you
-for the categories trimmed above. Three gaps remain, all known:
-
-- **The box being down or off the network.** Everything above runs on it. The external check
-  below is the only thing that catches this.
-- **Anything inside Supabase**, which is not this box at all.
-- **systemd unit state.** `fail2ban` or `nftables` dying is silent. `systemd-units` is its
-  own plugin, not a go.d module, and `netdata.conf` switches it off. It would produce
-  nothing in this container anyway: it talks to systemd over D-Bus, and `/run/systemd` is
-  not mounted. Closing this gap means mounting the host's systemd socket *and* filtering to
-  a few units, or every unit on the box lands back on the dashboard. That is not done. The
-  units that would take the service down with them (`docker`, the API container) are
-  already covered by the container and health-check alarms.
+- **The box being down or off the network.** Everything above runs on it. Use a **free
+  external check** (UptimeRobot, Better Stack) on
+  `https://api.example.com/internal/healthz` with a keyword match on `"status":"ok"`.
+- **The deploy timer or Docker being stopped.** The alarms run from that timer, and its
+  service needs Docker.
+- **Anything inside Supabase**, and host services such as `fail2ban` and `nftables`.
 
 **Rotate the webhook if it has been pasted anywhere shared.** Anyone holding the URL can
 post into that channel. The blast radius is spam in one channel, not access to the box, and
@@ -1397,24 +1286,23 @@ the fix is free:
 2. Replace the `ALERT_DISCORD_WEBHOOK` line in `.env`.
 3. Re-run the deploy.
 
-**What this still cannot tell you.** Netdata runs on the box it watches. If the VPS is down
-or off the network, the dashboard is down with it and no alert is sent. Only a **free
-external check** (UptimeRobot, Better Stack) catches a whole-box outage. Point it at
-`https://api.example.com/internal/healthz` with a keyword match on `"status":"ok"`. Run one
-alongside Netdata; it is the one piece that cannot live on the box.
+**Remove what is left of Netdata.** The dashboard replaced it in `2.3.0`. A deploy stops
+managing the old container but does not remove it. Run this once, after the dashboard works:
 
-Two standing choices about the agent itself:
+```bash
+cd ~/app
+docker compose -f docker-compose.prod.yml up -d --remove-orphans
+docker volume ls --filter name=netdata
+```
 
-- **Retention and footprint.** Netdata's default database tiers keep roughly a day of
-  per-second data and months of downsampled history, sized to what the `netdatalib` volume
-  can take. On this box (3.7 GiB RAM, 38 GB disk) that is comfortable, but Netdata is the
-  largest thing in the stack by memory. The collector trim above already removed most of
-  the cost. If it ever crowds the API again, cut retention in `netdata/conf/netdata.conf`
-  and deploy. Editing it in the container instead (`./edit-config`) puts the box out of
-  step with git, the drift `netdata/conf/**` exists to prevent.
-- **Netdata Cloud stays unclaimed.** `DISABLE_TELEMETRY=1` is set and no claim token is
-  configured, so the agent talks to nobody. Claiming it would put the box's metrics on
-  someone else's dashboard. Make that decision deliberately, not by drift.
+**Warning:** the next command deletes Netdata's history for good. Use the three names the
+list above printed:
+
+```bash
+docker volume rm app_netdataconfig app_netdatalib app_netdatacache
+```
+
+Then delete the lines that start with `METRICS_` from `.env`.
 
 **Inspecting logs.** Everything lands in the host's systemd journal, which is persistent
 and survives the container swaps a deploy makes. There are two sources: the deploy runner
@@ -1587,15 +1475,24 @@ nearly every case:
 
 ## 14. Decisions - settled and open
 
+**Settled 2026-12-24:**
+
+- **Monitoring** - the admin dashboard and `deploy/alarms.py`, replacing Netdata. Netdata was
+  the largest thing in the stack by memory, and it needed a second login. What this gives
+  up: per-second charts, network and disk traffic, and history older than 24 hours.
+- **Dashboard address** - a Cloudflare tunnel with Access in front, for the dashboard only.
+  The API stays on Caddy, for the reasons under Ingress below. An IP list was rejected
+  because home addresses change.
+- **Dashboard sign-in** - Google with a list of allowed emails, plus an authenticator code.
+  There is no password form, so there is no password to guess.
+
 **Settled 2026-08-24:**
 
 - **Host** - self-hosted OVH VPS-1, replacing Render. Fixed monthly cost, full control, and
   Redis co-located so it can bind to an internal network with no tunnel or TLS.
-- **Ingress/domain** - a free FreeDNS name, `api.example.com` -> `203.0.113.10`, with
-  Caddy owning TLS through Let's Encrypt. Chosen over an owned domain (~$10/yr; swap later
-  by changing one Caddyfile hostname + `PUBLIC_BASE_URL`). Also chosen over a Cloudflare
+- **Ingress** - Caddy on the box, owning TLS through Let's Encrypt. Chosen over a Cloudflare
   Tunnel, which has zero inbound ports but adds a hop in the WebSocket path and a daemon to
-  keep up. The temporary name brought the pipeline up for free.
+  keep up. The first name was a free FreeDNS one; an owned domain replaced it on 2026-12-24.
 - **Deploy stack** - Docker Compose + Caddy, on a systemd poll. The draw is tagged images and
   one-step rollback.
 - **Deploy rollover** - plain `docker compose up -d` recreate, **accepting a ~1-3s 502 window
@@ -1624,7 +1521,7 @@ nearly every case:
 
 - Retire the old push-deploy `deploy` user if the box still carries it (section 9, "One-time
   box wiring", has the commands and the warning).
-- Move off the temp FreeDNS name to a permanent domain when ready (Caddyfile + `PUBLIC_BASE_URL`).
+- Drop the old FreeDNS name from the Caddyfile (section 5.7).
 - **Add a free external uptime check** on the public healthz with a `"status":"ok"` keyword
   match. Nothing on the box can report the box being down.
 

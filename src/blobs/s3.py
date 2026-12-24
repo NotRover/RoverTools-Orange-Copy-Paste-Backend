@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 import boto3
+import httpx
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
@@ -78,6 +79,13 @@ def head_object(blob_key: str) -> ObjectHead | None:
             return None
         raise
     return ObjectHead(size_bytes=int(head.get("ContentLength", 0)), checksum_sha256=head.get("ChecksumSHA256"))
+
+
+def put_object(key: str, mime_type: str, body: bytes) -> None:
+    """Store a file of our own, the way the app uploads one: not every store takes
+    the upload format boto3 uses by default."""
+    url = generate_presigned_put(key, mime_type, len(body))
+    httpx.put(url, content=body, headers={"Content-Type": mime_type}, timeout=30).raise_for_status()
 
 
 def delete_object(blob_key: str) -> None:

@@ -1,6 +1,9 @@
 # Reverse proxy + automatic TLS for the self-hosted backend.
-# Swap the hostname (and PUBLIC_BASE_URL in .env) to move domains.
-api.orangecp.rovertools.ctx.cl {
+# To move domains, add the new name here, change PUBLIC_BASE_URL in .env, and ship an app
+# with the new address. The second name is the old one: apps up to 0.7.1 have it built in.
+# Drop it once `min_app_version` is above that. Both names need a DNS record pointing at
+# the box BEFORE deploying, or Caddy will retry a cert it cannot validate.
+orangecp-api.notrover.dev, api.orangecp.rovertools.ctx.cl {
 	encode zstd gzip
 
 	# HSTS at the edge. Deferred so it replaces, rather than duplicates, the copy
@@ -10,9 +13,9 @@ api.orangecp.rovertools.ctx.cl {
 		defer
 	}
 
-	# The admin API and the metrics endpoint are not for the internet. Both still
-	# need the admin key, but nothing outside the box has a reason to reach them,
-	# so they answer 404 here. /internal/metrics is scraped from inside the compose
+	# The admin API, its dashboard and the metrics endpoint are not for the internet,
+	# so they answer 404 here. The dashboard is the last block below.
+	# /internal/metrics is scraped from inside the compose
 	# network only (nothing external scrapes it), so it is blocked too. Reach them
 	# from the box: `docker compose -f docker-compose.prod.yml exec api curl ...`.
 	# /internal/healthz stays public for uptime checks.
@@ -40,34 +43,34 @@ api.orangecp.rovertools.ctx.cl {
 	}
 }
 
-# Netdata dashboard. Register this name in FreeDNS (A -> the box) BEFORE deploying,
-# or Caddy will retry a cert it cannot validate.
+# The admin dashboard, for the Cloudflare tunnel only. This port is not published, so the
+# one way in from the internet is Cloudflare Access, which asks who you are before a
+# request gets here (docs/DEPLOY.md section 12). The API then checks for itself: a Google
+# sign-in for an allowed email and an authenticator code (src/admin/access.py).
 #
-# Basic auth is not optional here. The Netdata agent dashboard has no login of its
-# own and reports processes, listening ports, disk layout and container internals -
-# published bare it is a free reconnaissance page for the box. Credentials come from
-# .env via the caddy service's environment (docs/DEPLOY.md section 12); Caddy refuses
-# to start if METRICS_AUTH_HASH is unset, which is the intended failure.
-status.rovertools.ctx.cl {
+# The hostname is set in Cloudflare and not here. Cloudflare does the TLS.
+http://:8081 {
 	encode zstd gzip
 
-	header {
-		Strict-Transport-Security "max-age=31536000; includeSubDomains"
-		defer
+	# `route` keeps this order. Without it Caddy sorts the directives itself, and the
+	# last line would answer before the proxy.
+	route {
+		redir / /internal/dashboard/
+
+		@dashboard path /internal/dashboard/* /internal/v1/* /internal/healthz /.well-known/orange-copy-paste.json
+		reverse_proxy @dashboard {
+			# The shared admin key only works on the box, so it cannot be guessed from outside.
+			header_up -X-Admin-Key
+			# The visitor and not the tunnel, or one person's failed tries lock everyone out.
+			header_up X-Forwarded-For {header.Cf-Connecting-Ip}
+			header_up X-Forwarded-Proto https
+			dynamic a {
+				name api
+				port 8000
+				resolvers 127.0.0.11
+			}
+		}
+
+		respond 404
 	}
-
-	# Source allow-list. METRICS_ALLOW_CIDR is space-separated CIDRs from .env,
-	# substituted when the Caddyfile is loaded; the compose default is everyone,
-	# with basic auth still in front. Narrow it to your own address(es) to take
-	# the dashboard off the internet entirely (docs/DEPLOY.md section 12).
-	@not_allowed not remote_ip {$METRICS_ALLOW_CIDR:0.0.0.0/0 ::/0}
-	respond @not_allowed 403
-
-	basic_auth {
-		{env.METRICS_AUTH_USER} {env.METRICS_AUTH_HASH}
-	}
-
-	# Netdata streams over websockets for live charts; Caddy proxies the upgrade
-	# with no extra config.
-	reverse_proxy netdata:19999
 }

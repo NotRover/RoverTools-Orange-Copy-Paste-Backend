@@ -36,7 +36,7 @@ SELF="$APP_DIR/deploy/deploy.sh"
 SELF_HASH="$(sha256sum "$SELF" | cut -d' ' -f1)"
 BOX="$(hostname)"
 
-# Deploy notifications, to the same Discord channel Netdata alarms use. The deploy
+# Deploy notifications, to the same Discord channel as deploy/alarms.py. The deploy
 # reports on itself rather than relying on something else noticing: a oneshot unit
 # that is inactive between runs is a weak thing to infer health from, and a pipeline
 # that breaks quietly is the failure mode that cost us most this month (docs/DEPLOY.md
@@ -100,6 +100,13 @@ trap 'rc=$?; if (( rc != 0 )); then FIELDS=""; field "Failed at" "$STAGE"; field
 # Nothing pings a monitor here: the notify() calls above are the report. A oneshot
 # unit is idle by design, so its systemd state cannot distinguish a healthy pipeline
 # from a stopped timer (docs/DEPLOY.md section 12).
+# Disk, memory, containers and the API, on every poll. Here because this already runs on
+# the box, outside the API it watches. A failure never stops a deploy. Not on the re-exec
+# below: that is the same poll.
+if [[ -z "${DEPLOY_REEXEC:-}" ]]; then
+	timeout 90 python3 deploy/alarms.py || echo "deploy: the alarm check failed" >&2
+fi
+
 STAGE="git fetch"
 git fetch --quiet origin main
 LOCAL="$(git rev-parse HEAD)"
@@ -194,44 +201,6 @@ if [[ -n "$(docker compose -f "$COMPOSE" ps -q caddy)" ]]; then
 	CADDY_STATE="reloaded"
 fi
 
-# Ship Netdata config from the repo. It cannot be bind-mounted: the entrypoint
-# copies stock config into /etc/netdata on every start, and a read-only mount under
-# that path makes the cp fail and the container crash-loop (docs/DEPLOY.md section 12). So the
-# files live in git under netdata/conf/ (mirroring /etc/netdata/) and the deploy
-# installs them, which keeps the whole monitoring setup reproducible from the repo
-# rather than retyped into a volume by hand. Secrets stay out: the Discord webhook
-# comes from ALERT_DISCORD_WEBHOOK in .env via the container's environment.
-# Restart only when something actually changed - netdata does not re-read on its own.
-STAGE="netdata config"
-if [[ -n "$(docker compose -f "$COMPOSE" ps -q netdata)" ]]; then
-	NETDATA_SEEN=0; NETDATA_DIRTY=0
-	# fd 3, not stdin. `docker compose exec` reads stdin even with -T, so a loop fed
-	# through stdin has its remaining filenames eaten by the first exec - the loop then
-	# ends after one iteration, prints nothing and exits 0. That is what shipped the
-	# netdata.conf trim as a no-op (commit 96f7768). The inner commands get /dev/null too.
-	while IFS= read -r CFG <&3; do
-		NETDATA_SEEN=$((NETDATA_SEEN + 1))
-		DEST="/etc/netdata/${CFG#netdata/conf/}"
-		HAVE="$(docker compose -f "$COMPOSE" exec -T netdata cat "$DEST" </dev/null 2>/dev/null || true)"
-		if [[ "$HAVE" != "$(cat "$CFG")" ]]; then
-			echo "deploy: installing ${DEST}"
-			docker compose -f "$COMPOSE" exec -T netdata mkdir -p "$(dirname "$DEST")" </dev/null
-			docker compose -f "$COMPOSE" cp "$CFG" "netdata:${DEST}" </dev/null
-			NETDATA_DIRTY=$((NETDATA_DIRTY + 1))
-		fi
-	done 3< <(find netdata/conf -type f -name "*.conf" | sort)
-	# Always say what happened. "Nothing printed" has meant "silently did nothing" twice
-	# here, so the count is the difference between a no-op and a working no-change run.
-	echo "deploy: netdata config ${NETDATA_SEEN} checked, ${NETDATA_DIRTY} updated"
-	if (( NETDATA_SEEN == 0 )); then
-		echo "deploy: no netdata config found under netdata/conf - refusing to call that fine" >&2
-		exit 1
-	fi
-	if (( NETDATA_DIRTY > 0 )); then
-		docker compose -f "$COMPOSE" restart netdata
-	fi
-fi
-
 # Keep the last few tagged images for rollback; drop older ones. Best-effort.
 docker images "${IMAGE_REPO}" --format '{{.ID}} {{.Tag}}' \
 	| awk '$2 != "latest"' | tail -n +$((KEEP_IMAGES + 1)) | awk '{print $1}' \
@@ -265,7 +234,7 @@ field "Image" "${IMAGE}"
 field "Commits" "${NCOMMITS} (${PREV:0:7} -> ${SHA})"
 field "Files changed" "${NFILES}"
 field "Took" "${TOOK}s"
-field "Config" "caddy ${CADDY_STATE}, netdata ${NETDATA_SEEN:-0} checked / ${NETDATA_DIRTY:-0} updated"
+field "Config" "caddy ${CADDY_STATE}"
 
 # A deploy never runs Alembic (see docs/DEPLOY.md). If a revision shipped in this range
 # the database is now behind the code, and the symptom is a live route 500ing on a

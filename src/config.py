@@ -58,14 +58,14 @@ class Settings(BaseSettings):
     # this service puts in front of a person (space invites, the password-reset
     # redirect). Single source, so pointing a domain at the deployment is an env
     # change rather than a code change. No trailing slash.
-    public_base_url: str = "https://api.orangecp.rovertools.ctx.cl"
+    public_base_url: str = "https://orangecp-api.notrover.dev"
     # Where a password-reset mail lands. The page lives on the static site, not
     # here: it needs nothing from a server, and hosting it away from the API means
     # a reset survives the API changing hostname - which is not hypothetical, it is
     # what broke it once, when the backend left Render and the old redirect was
     # left behind in Supabase's allow-list. `/reset` on this service only forwards
     # to it, for installs built before that page existed.
-    reset_page_url: str = "https://orange-copy-paste-app.pages.dev/reset"
+    reset_page_url: str = "https://orangecp.notrover.dev/reset"
     # The interactive API docs and the OpenAPI schema. Off by default, so a
     # deployment that configures nothing keeps them private: the schema is a full
     # map of the surface, including the `/internal` admin routes, and publishing
@@ -112,6 +112,13 @@ class Settings(BaseSettings):
     # ── Admin ─────────────────────────────────────────────────────────────────────
     admin_api_key: str = ""  # Required for /internal/* admin endpoints; empty disables them (503)
 
+    # Who may sign in to the admin API, as Google account emails separated by commas. Empty
+    # lets nobody in. What each one may do is their role in `admin_users`.
+    admin_emails: str = ""
+    # The Docker socket proxy, for the dashboard's list of containers and images. Empty
+    # turns that list off. Never the socket itself.
+    docker_api_url: str = ""
+
     # ── Email (sharing invites only; verification/reset are handled by Supabase) ──
     email_provider: str = "brevo"  # "brevo" | "smtp"
     brevo_api_key: str = ""
@@ -124,6 +131,10 @@ class Settings(BaseSettings):
     @property
     def sql_echo_enabled(self) -> bool:
         return self.app_env == "development" and self.sql_echo
+
+    @property
+    def admin_email_list(self) -> frozenset[str]:
+        return frozenset(e.strip().lower() for e in self.admin_emails.split(",") if e.strip())
 
     @property
     def cors_origins(self) -> list[str]:

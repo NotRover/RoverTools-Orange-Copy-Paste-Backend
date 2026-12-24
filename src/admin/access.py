@@ -2,8 +2,11 @@
 
 Two ways in:
 
-- **A named admin**: a Supabase login that passed a second factor (`aal2` in the
-  token), whose id is in `admin_users`. This is what a panel uses.
+- **A named admin**: a Google sign-in through Supabase, with an email in `ADMIN_EMAILS`
+  and a second factor (`aal2` in the token), whose id is in `admin_users`. This is what
+  the dashboard uses. A password sign-in to the same account is refused, so there is no
+  password to guess. The second factor counts for `ADMIN_SESSION_SECONDS`, however often
+  the token is refreshed, so a stolen session ends by itself.
 - **The shared `X-Admin-Key`**: for machines such as the metrics reader. It names
   nobody, so once one named admin exists it can only read.
 
@@ -41,6 +44,7 @@ _RANK: dict[str, int] = {"view": 1, "support": 2, "operate": 3}
 ADMIN_RATE_LIMIT = "60/minute"
 ADMIN_MAX_FAILURES = 10
 ADMIN_FAILURE_WINDOW_SECONDS = 15 * 60
+ADMIN_SESSION_SECONDS = 12 * 3600
 _admin_limit = parse(ADMIN_RATE_LIMIT)
 
 
@@ -82,6 +86,12 @@ async def _identify(
 
     if authorization and authorization.lower().startswith("bearer "):
         claims = await verify_supabase_token(authorization[7:])
+        # Supabase signs how the session began into the token, and a refresh keeps it.
+        methods = {m["method"]: m.get("timestamp", 0) for m in claims.get("amr") or []}
+        if "oauth" not in methods:
+            raise await _refuse(redis, key, "google_required")
+        if str(claims.get("email", "")).lower() not in settings.admin_email_list:
+            raise await _refuse(redis, key, "email_not_allowed")
         admin = None
         try:
             admin = await db.get(AdminUser, uuid.UUID(str(claims.get("sub"))))
@@ -89,7 +99,7 @@ async def _identify(
             pass
         if admin is None:
             raise await _refuse(redis, key, "not_an_admin")
-        if claims.get("aal") != "aal2":
+        if claims.get("aal") != "aal2" or methods.get("totp", 0) < time.time() - ADMIN_SESSION_SECONDS:
             raise await _refuse(redis, key, "second_factor_required")
         return Actor(admin.name, admin.role, admin.user_id)
 

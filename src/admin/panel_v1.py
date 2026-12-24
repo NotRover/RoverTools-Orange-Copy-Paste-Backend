@@ -1,4 +1,4 @@
-"""The routes a future admin panel stands on. Mounted under `/internal/v1/admin`.
+"""The routes the admin dashboard (`src/web/dashboard/`) stands on. Mounted under `/internal/v1/admin`.
 
 Every write needs a reason and leaves an audit record. Looking somebody up leaves one
 too: the people with this access should be able to answer for it.
@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src import realtime, operating_settings, supabase_admin
 from src.accounts import service as accounts
 from src.accounts.models import Plan
-from src.admin import users
+from src.admin import docker, host, users
 from src.admin.access import Actor, audit, require
 from src.admin.models import AdminAudit, AdminUser
 from src.admin.schemas_v1 import (
@@ -26,12 +26,14 @@ from src.admin.schemas_v1 import (
     AuditPage,
     DeletionPreview,
     DeletionScheduled,
+    DockerOut,
     LimitRequest,
     PlanOut,
     PlanRequest,
     PlanUpsert,
     ReasonCount,
     ReasonRequest,
+    ServerOut,
     SettingOut,
     SettingRequest,
     SignedOut,
@@ -182,7 +184,7 @@ async def list_settings():
     return [
         SettingOut(
             key=k, about=s.about, value=operating_settings.get(k), default=operating_settings.default(k),
-            locked=operating_settings.locked(k), low=s.low if numeric[k] else None,
+            locked=operating_settings.locked(k), per_account=s.per_account, low=s.low if numeric[k] else None,
             high=s.high if numeric[k] else None, choices=list(s.choices),
         )
         for k, s in operating_settings.REGISTRY.items()
@@ -290,6 +292,24 @@ async def sync_health(db: Db, hours: Annotated[int, Query(ge=1, le=72)] = 24):
         apply_ms_p95=round(p95) if p95 is not None else None,
         live_connections=realtime.live_connections(),
     )
+
+
+# ── The server itself ─────────────────────────────────────────────────────────
+
+
+@router.get("/server", response_model=ServerOut, dependencies=[Depends(require("view"))])
+async def server(redis: Cache):
+    try:
+        now = host.read()
+    except OSError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="server_stats_unavailable") from exc
+    now.history = await host.history(redis)
+    return now
+
+
+@router.get("/docker", response_model=DockerOut, dependencies=[Depends(require("view"))])
+async def docker_overview():
+    return await docker.overview()
 
 
 # ── Admins and the audit log ──────────────────────────────────────────────────
