@@ -22,26 +22,13 @@ services:
     networks:
       edge:
         ipv4_address: 172.30.57.10
+      tunnel:
     volumes:
       - ./caddy:/etc/caddy:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
       - api
-    # Credentials for the metrics site's basic auth. The hash is generated with
-    # `docker run --rm -it caddy:2-alpine caddy hash-password` and lives in .env - see
-    # docs/DEPLOY.md section 12. Compose interpolates .env VALUES, so every $ in the
-    # bcrypt hash must be doubled to $$ in .env or it expands to nothing and Caddy
-    # gets a blank hash - which fails closed, refusing you as well as everyone else.
-    # The `:?` is deliberate: an unset hash must fail the deploy loudly, not start
-    # Caddy with the metrics site wide open.
-    environment:
-      - METRICS_AUTH_USER=${METRICS_AUTH_USER:-admin}
-      - METRICS_AUTH_HASH=${METRICS_AUTH_HASH:?set METRICS_AUTH_HASH in .env}
-      # Source ranges allowed to reach the status site, space-separated CIDRs.
-      # Defaults to everyone (basic auth still applies); narrow it to your own
-      # address in .env - see docs/DEPLOY.md section 12.
-      - METRICS_ALLOW_CIDR=${METRICS_ALLOW_CIDR:-0.0.0.0/0 ::/0}
     # Ship logs to the host journal (persistent, survives the rollout that
     # replaces this container, size-capped by journald). Read with
     # `journalctl -t rovertools-caddy`. See docs/DEPLOY.md section 12.
@@ -60,6 +47,7 @@ services:
       # uvicorn believes. Set here rather than in .env so it cannot drift from
       # the ipv4_address above.
       - FORWARDED_ALLOW_IPS=172.30.57.10
+      - DOCKER_API_URL=http://dockerproxy:2375
     networks:
       - edge
     depends_on:
@@ -70,63 +58,30 @@ services:
       options:
         tag: rovertools-api
 
-  # Netdata - metrics for the box and every container (docs/DEPLOY.md section 12).
-  # No host port: Caddy publishes it on the status subdomain behind basic auth,
-  # because the agent dashboard has no authentication of its own and exposes
-  # processes, listening ports and container internals.
-  #
-  # Collector config is NOT bind-mounted: the entrypoint copies stock config into
-  # /etc/netdata on every start, and a read-only mount anywhere under it makes that
-  # cp fail and the container crash-loop. deploy.sh installs netdata/go.d/*.conf into
-  # the netdataconfig volume instead, so the file still ships from git.
-  #
-  # The host mounts are the specific ones Netdata documents for its collectors
-  # (/proc, /sys, os-release, passwd/group), all read-only; the whole host root
-  # filesystem is deliberately NOT mounted, so a compromised agent cannot read
-  # the box's files (.env included). The container gets no route to the Docker
-  # socket - container names come from dockerproxy below.
-  #
-  # SYS_ADMIN and apparmor:unconfined are gone. Netdata runs without them; what
-  # they bought was mapping container network interfaces to container names
-  # (cgroup-network) and host mount-point disk-space charts. SYS_PTRACE stays for
-  # per-process charts. See docs/DEPLOY.md section 12 for what to check.
-  netdata:
-    image: netdata/netdata:stable
+  # Cloudflare's tunnel, the only way to the admin dashboard from outside. It connects out
+  # to Cloudflare and publishes no port. Where it sends requests is set in Cloudflare, so it
+  # sits on a network with nothing but Caddy: a changed route there cannot reach Redis, the
+  # API or the Docker proxy. Without a token it keeps restarting and only the dashboard is
+  # affected.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
     restart: unless-stopped
-    hostname: your-vps-hostname          # the name shown in the dashboard
-    pid: host                       # so process charts see the host's processes
+    command: tunnel --no-autoupdate run
     networks:
-      - edge
-    cap_add:
-      - SYS_PTRACE
+      - tunnel
     environment:
-      - DOCKER_HOST=dockerproxy:2375
-      - DISABLE_TELEMETRY=1         # no anonymous stats; Netdata Cloud stays unclaimed
-      # Discord alarm webhook, read by netdata/conf/health_alarm_notify.conf. Named
-      # ALERT_ rather than DISCORD_WEBHOOK_URL on purpose: the stock notify config
-      # assigns DISCORD_WEBHOOK_URL="" before ours is sourced, which would shadow it.
-      - ALERT_DISCORD_WEBHOOK=${ALERT_DISCORD_WEBHOOK:-}
-    volumes:
-      - netdataconfig:/etc/netdata
-      - netdatalib:/var/lib/netdata
-      - netdatacache:/var/cache/netdata
-      - /etc/passwd:/host/etc/passwd:ro
-      - /etc/group:/host/etc/group:ro
-      - /etc/localtime:/etc/localtime:ro
-      - /proc:/host/proc:ro
-      - /sys:/host/sys:ro
-      - /etc/os-release:/host/etc/os-release:ro
-      - /var/log:/host/var/log:ro
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - caddy
     logging:
       driver: journald
       options:
-        tag: rovertools-netdata
+        tag: rovertools-cloudflared
 
-  # Read-only Docker socket proxy, so Netdata can label containers by name without
-  # holding the socket itself. CONTAINERS=1 allows GET /containers and nothing else;
-  # POST is refused outright. Not published, not reachable from outside the compose
-  # network - which is the difference between this and mounting the socket into a
-  # web-facing service (section 9).
+  # Read-only Docker socket proxy, for the dashboard's list of containers and images.
+  # The API never holds the socket itself. CONTAINERS and IMAGES allow GET on those two
+  # and nothing else; POST is refused outright, so nothing here can start, stop or delete.
+  # No published port, so it cannot be reached from outside the compose network.
   dockerproxy:
     image: tecnativa/docker-socket-proxy:0.3
     restart: unless-stopped
@@ -134,6 +89,7 @@ services:
       - edge
     environment:
       - CONTAINERS=1
+      - IMAGES=1
       - POST=0
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -172,10 +128,9 @@ networks:
         # Fixed so Caddy can have a fixed address (above). Change both, and
         # FORWARDED_ALLOW_IPS, together if this ever collides with a host network.
         - subnet: 172.30.57.0/24
+  # Caddy and cloudflared, and nothing else.
+  tunnel:
 
 volumes:
   caddy_data:
   caddy_config:
-  netdataconfig:  # /etc/netdata - alarm + notification config you edit on the box
-  netdatalib:     # /var/lib/netdata - the metrics database; this is the history
-  netdatacache:   # /var/cache/netdata - rebuildable, safe to drop

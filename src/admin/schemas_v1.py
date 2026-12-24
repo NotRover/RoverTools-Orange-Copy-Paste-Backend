@@ -166,6 +166,8 @@ class SettingOut(BaseModel):
     default: int | bool | str
     # Set in the environment, so it cannot be changed here.
     locked: bool
+    # A plan or one account may have its own value.
+    per_account: bool
     low: int | None
     high: int | None
     choices: list[str]
@@ -221,3 +223,58 @@ class SyncHealth(BaseModel):
     apply_ms_p50: int | None
     apply_ms_p95: int | None
     live_connections: int
+
+
+# ── The server itself (`host.py`, `docker.py`) ───────────────────────────────────
+
+
+class ServerSample(BaseModel):
+    """Percent in use, one a minute."""
+
+    at: int
+    cpu: float
+    memory: float
+    disk: float
+
+
+class ServerOut(BaseModel):
+    # Over the last minute. Null in the first minute after a start.
+    cpu_percent: float | None
+    cpu_count: int
+    memory_used: int
+    memory_total: int
+    swap_used: int
+    swap_total: int
+    disk_used: int
+    disk_total: int
+    # Over 1, 5 and 15 minutes.
+    load: list[float]
+    uptime_seconds: int
+    # Oldest first, at most a day.
+    history: list[ServerSample]
+
+
+class ContainerOut(BaseModel):
+    name: str
+    image: str
+    state: str
+    # Null when the image has no health check.
+    health: str | None
+    restarts: int
+    started_at: int | None
+    # 100 is one whole core.
+    cpu_percent: float | None
+    memory_bytes: int | None
+
+
+class ImageOut(BaseModel):
+    id: str
+    tags: list[str]
+    size_bytes: int
+    created_at: int
+    in_use: bool
+
+
+class DockerOut(BaseModel):
+    containers: list[ContainerOut]
+    images: list[ImageOut]

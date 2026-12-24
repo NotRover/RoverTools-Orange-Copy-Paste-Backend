@@ -91,6 +91,8 @@ All settings come from environment variables or `.env`. Defaults are in `src/con
 | `APP_CORS_ORIGINS` | Allowed origins, comma separated. |
 | `EMAIL_PROVIDER`, `BREVO_API_KEY` or `SMTP_*`, `EMAIL_FROM` | Email for space invites only. Supabase sends sign-up and password emails. |
 | `ADMIN_API_KEY` | Opens the metrics and admin endpoints to machines. Once a named admin exists, it can only read. |
+| `ADMIN_EMAILS` | Google account emails that may sign in as admins, comma separated. Empty lets nobody in. |
+| `DOCKER_API_URL` | A read-only Docker socket proxy, for the dashboard's container list. Empty turns the list off. |
 | `DOCS_ENABLED` | Serves the interactive API docs. Off by default. |
 
 Limits, rates, retention and feature switches are operating settings: they are in the database, and an admin changes them while the server runs. A setting that is also in the environment is locked to that value. They are declared, with defaults and ranges, in `src/operating_settings.py`.
@@ -106,7 +108,7 @@ Product routes are versioned and get their prefixes from `src/version.py`; healt
 - **accounts:** the plan and limits of the signed-in account.
 - **spaces** and **invites:** spaces, membership, join requests, invites, and handing out space keys.
 - **realtime:** the WebSocket that carries live changes and presence.
-- **ops and admin:** health and metrics probes, and a management API for named admins, with roles and an audit log.
+- **ops and admin:** health and metrics probes, and a management API for named admins, with roles and an audit log. The admin dashboard is at `/internal/dashboard/`.
 
 Every route, payload and socket event is in [`docs/architecture.md`](docs/architecture.md). This README leaves them out on purpose, so it cannot drift from the contract.
 
@@ -150,7 +152,7 @@ src/
 |- blobs/               file links and quota
 |- announcements/       messages from the server to users
 |- admin/               probes, named admins, audit log, user management
-`- web/                 web pages people open in a browser (templates/)
+`- web/                 web pages people open in a browser (templates/), and the admin dashboard (dashboard/)
 
 migrations/versions/    Alembic migrations
 tests/                  pytest, one module per area

@@ -10,6 +10,7 @@ from sqlalchemy.exc import DBAPIError
 
 from src import operating_settings, supabase_admin
 from src.accounts import service as accounts
+from src.admin import access
 from src.admin import users as admin_users
 from src.admin.models import AdminAudit, AdminUser
 from src.auth.models import Profile
@@ -26,15 +27,24 @@ def _clean(monkeypatch):
     monkeypatch.setattr(settings, "admin_api_key", KEY["X-Admin-Key"])
     monkeypatch.setattr(operating_settings, "_stored", {})
     accounts.forget()
+    monkeypatch.setattr(settings, "admin_emails", "other@example.com, Admin@Example.com")
     yield
     accounts.forget()
 
 
-async def _admin(db, role: str, aal: str = "aal2") -> dict:
+def _amr(first: str = "oauth", code_age: float = 0) -> list[dict]:
+    now = int(time.time())
+    return [{"method": "totp", "timestamp": int(now - code_age)}, {"method": first, "timestamp": now}]
+
+
+GOOGLE = {"email": "admin@example.com", "amr": _amr(), "aal": "aal2"}
+
+
+async def _admin(db, role: str, **claims) -> dict:
     uid = uuid.uuid4()
     db.add(AdminUser(user_id=uid, name=f"Test {role}", role=role, created_at=0))
     await db.commit()
-    return {"Authorization": f"Bearer {make_token(str(uid), aal=aal)}"}
+    return {"Authorization": f"Bearer {make_token(str(uid), **GOOGLE | claims)}"}
 
 
 def _h(auth: dict) -> dict:
@@ -56,8 +66,48 @@ async def test_an_admin_needs_a_second_factor(client, db):
     assert (await client.get(f"{A}/users", headers=await _admin(db, "view"))).status_code == 200
 
 
-async def test_a_normal_user_is_not_an_admin(client, auth_headers):
-    r = await client.get(f"{A}/users", headers=_h(auth_headers))
+@pytest.mark.parametrize("claims,detail", [
+    ({"amr": _amr("password")}, "google_required"),
+    ({"amr": None}, "google_required"),
+    ({"email": "stranger@example.com"}, "email_not_allowed"),
+    ({"email": None}, "email_not_allowed"),
+    ({"amr": _amr(code_age=12 * 3600 + 60)}, "second_factor_required"),
+    ({"amr": [{"method": "oauth"}]}, "second_factor_required"),
+])
+async def test_an_admin_signs_in_with_google_and_an_allowed_email(client, db, claims, detail):
+    r = await client.get(f"{A}/users", headers=await _admin(db, "operate", **claims))
+    assert (r.status_code, r.json()["detail"]) == (403, detail)
+
+
+async def test_no_admin_route_answers_without_a_sign_in(client, monkeypatch):
+    """The dashboard's address is open to the internet, so this is the lock."""
+    monkeypatch.setattr(access, "ADMIN_MAX_FAILURES", 1000)
+    checked = 0
+    for path, methods in client._transport.app.openapi()["paths"].items():
+        if not path.startswith("/internal/v1"):
+            continue
+        for method in methods:
+            r = await client.request(method, path.replace("{", "").replace("}", ""), json={})
+            assert r.status_code == 403, (method, path, r.status_code)
+            checked += 1
+    assert checked > 25
+
+
+async def test_an_empty_email_list_lets_nobody_in(client, db, monkeypatch):
+    monkeypatch.setattr(settings, "admin_emails", "")
+    r = await client.get(f"{A}/users", headers=await _admin(db, "operate"))
+    assert (r.status_code, r.json()["detail"]) == (403, "email_not_allowed")
+
+
+async def test_guessing_locks_the_address_out(client, db):
+    good, bad = await _admin(db, "view"), {"X-Admin-Key": "a guess"}
+    assert [(await client.get(f"{A}/me", headers=bad)).status_code for _ in range(11)] == [403] * 10 + [429]
+    assert (await client.get(f"{A}/me", headers=good)).status_code == 429
+
+
+async def test_an_allowed_email_still_needs_a_role(client):
+    h = {"Authorization": f"Bearer {make_token(str(uuid.uuid4()), **GOOGLE)}"}
+    r = await client.get(f"{A}/users", headers=h)
     assert (r.status_code, r.json()["detail"]) == (403, "not_an_admin")
 
 

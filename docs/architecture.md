@@ -135,6 +135,8 @@ src/
 │   ├── panel_v1.py             # Routes for users, plans, settings, traces, admins, audit
 │   ├── users.py                # What an admin can do to an account
 │   ├── grant.py                # Command that makes the first admin
+│   ├── host.py                 # CPU, memory, disk and load, with 24 hours of history
+│   ├── docker.py               # Containers and images, read-only
 │   ├── router_v1.py            # Stats, email, announcements
 │   ├── router.py               # Probes and discovery, which have no version
 │   ├── service.py
@@ -150,9 +152,9 @@ tests/                          # pytest, one module per domain (test_auth, test
 caddy/                          # Caddyfile (reverse proxy + TLS)
 deploy/                         # On-box build-and-deploy, polled by a systemd timer
 ├── deploy.sh
+├── alarms.py                   # Posts to Discord when the box needs a person
 ├── rovertools-deploy.service
 └── rovertools-deploy.timer
-netdata/                        # Host metrics config
 scripts/                        # One-off scripts (render_supabase_emails.py)
 docs/                           # architecture.md (this file), DEPLOY.md, ANNOUNCEMENTS.md, supabase-email/
 Dockerfile
@@ -296,10 +298,18 @@ and the routes: [section 5.7](#57-internal-routes).
 - Suspension and scheduled deletion are columns on `profiles`, so every request sees
   them. The Supabase account is banned or deleted too, through the Admin API
   (`src/supabase_admin.py`), which needs `SUPABASE_SERVICE_ROLE_KEY`.
+- Server figures come from `/proc` and the root disk. Docker does not hide the machine's own
+  numbers from a container, so nothing is mounted. One sample a minute goes to a Redis list
+  that keeps the last 1440.
+- Containers and images come from a read-only Docker socket proxy at `DOCKER_API_URL`. Only
+  the fields in `DockerOut` leave the module, because Docker's own answer includes each
+  container's environment.
 
 ### 2.8 Web pages (`src/web/`)
 
-The only HTML this service serves is `/join`: a space invite has to survive being
+This service serves two sets of HTML: `/join` for users, and the admin dashboard.
+
+`/join` exists because a space invite has to survive being
 pasted into an email or a chat window, where an `orange://` URL is stripped or
 silently ignored.
 
@@ -311,8 +321,12 @@ silently ignored.
   depend on this service keeping its hostname or being up. This route exists only
   for installs whose compiled-in `redirect_to` still names this host, and can be
   dropped once those have aged out.
+- `/internal/dashboard/` - the admin dashboard, plain files in `src/web/dashboard/` with no
+  build step. It holds no data and no secret. It signs in with Google and an authenticator
+  code, then calls the admin API as that person. Its CSP allows its own files, this server
+  and the Supabase project, and no inline script.
 
-Four decisions worth keeping:
+Four decisions worth keeping about the pages for users:
 
 - **Unversioned**, alongside the infra probes (see [section 5.0](#50-versioning)).
   `version.py` versions the product API because the desktop app negotiates a contract
@@ -1377,12 +1391,18 @@ view     GET  /admin/admins       operate  PUT /admin/admins/{user_id}
 operate  POST /admin/admins/{user_id}/remove    { reason }
 view     GET  /admin/audit?target=
 view     GET  /stats
+view     GET  /admin/server                     CPU, memory, disk, load, last 24 hours
+view     GET  /admin/docker                     containers and images
 view     GET  /admin/email        operate  POST /admin/email/test      { to }
-operate  POST /admin/announcements              DELETE /admin/announcements/{id}  (section 16)
+view     GET  /admin/announcements              the last 100 sent  (section 16)
+operate  POST /admin/announcements              DELETE /admin/announcements/{id}
 ```
 
-**Who gets in.** A named admin sends a Supabase access token. The token must come from a
-two-factor sign-in (`aal2`), and the account must be in `admin_users`. The shared
+**Who gets in.** A named admin sends a Supabase access token. It must come from a Google
+sign-in (`403 google_required`), for an email in `ADMIN_EMAILS` (`403 email_not_allowed`),
+with a second factor (`aal2`) entered in the last 12 hours
+(`403 second_factor_required`), and the account must be in `admin_users`
+(`403 not_an_admin`). An empty `ADMIN_EMAILS` lets no named admin in. The shared
 `X-Admin-Key` still works for scripts. Once a named admin exists the key can only read.
 Every change, and every look at one account or trace, is written to `admin_audit` with the
 admin's name. How to make the first admin: `docs/DEPLOY.md`.
@@ -1393,9 +1413,10 @@ files.
 
 Every admin route is limited per client IP. Ten failed attempts from one IP lock that IP
 out (`429`) for 15 minutes, and the key is compared in constant time. In production
-Caddy answers `404` for every `/internal/*` path except `/internal/healthz`, so the
-admin API and `/internal/metrics` are reachable only from inside the box (see
-`docs/DEPLOY.md`).
+Caddy answers `404` on the API's address for every `/internal/*` path except
+`/internal/healthz`. The dashboard and `/internal/v1/*` are reached from outside only through
+a Cloudflare tunnel with Access in front, and `X-Admin-Key` is dropped on that path.
+`/internal/metrics` is reachable only from inside the box (see `docs/DEPLOY.md`).
 
 Invite delivery is best-effort and its failures are swallowed (see
 `email.send_sharing_invite`), so a broken mail config is invisible from the client. The
@@ -2319,6 +2340,18 @@ still gets it from `GET /api/v1/announcements`, and one that is connected does n
 for its next refresh. The client keys both on `announcement:<id>`, making a double
 delivery a no-op.
 
+**What a notice can carry** beyond its title and body travels in `data`, so an app that
+does not know a key ignores it. Every value is a string.
+
+| `data` key | Sent as | Meaning |
+|---|---|---|
+| `level` | `level` | `important` or `critical`. Absent means normal. |
+| `details` | `details`, up to 10,000 characters | The full text: `## ` headings, `- ` lists, `**bold**` and `[links](https://...)`. |
+| `image` | `image`, base64, up to 1 MB | The type of its picture: PNG, JPEG or WebP. `GET /api/v1/announcements/{id}/image` returns `{ presigned_get_url }`, or 404 for an account the notice was not sent to. |
+
+The picture is stored in the file bucket under `announcements/<id>`. It has no row in
+`blobs`, so it counts towards nobody's storage.
+
 **Reads are watermarked, not marked read.** There is no per-user read state here; the
 endpoint answers "what is newer than `since`". A client dismisses a message by advancing
 its own watermark past whatever it was handed, and never asks for that window again, so
@@ -2330,7 +2363,8 @@ current rather than a changelog.
 |---|---|
 | `expires_at` | The row stops being served after it. A notice about Tuesday's maintenance is worse than useless on Friday, and without a stop date every new device would be told about every window the service ever had. |
 | `POST /internal/v1/admin/announcements` (role `operate`) | Posting is an admin act. |
-| `DELETE /internal/v1/admin/announcements/{id}` | Stops the row being served. Devices already told keep their copy, since this is the server forgetting rather than a recall. |
+| `GET /internal/v1/admin/announcements` (role `view`) | The last 100, whoever they were for, ended or not. |
+| `DELETE /internal/v1/admin/announcements/{id}` | Stops the row being served and deletes its picture. Devices already told keep their copy, since this is the server forgetting rather than a recall. |
 
 ---
 

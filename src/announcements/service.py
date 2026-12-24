@@ -1,12 +1,14 @@
 import uuid
 from datetime import UTC, datetime
 
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.announcements.models import Announcement
 from src.announcements.schemas_v1 import AnnouncementCreateRequest, AnnouncementOut
 from src.auth.models import Profile
+from src.blobs import s3
 
 # How far back a fresh device is told about. A first launch should arrive with
 # what is current, not a changelog of every notice the service has ever posted.
@@ -19,6 +21,20 @@ MAX_RETURNED = 100
 
 def _now_ms() -> int:
     return int(datetime.now(UTC).timestamp() * 1000)
+
+
+def image_key(announcement_id: uuid.UUID) -> str:
+    return f"announcements/{announcement_id}"
+
+
+def _image_type(raw: bytes) -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    raise ValueError("The picture must be a PNG, JPEG or WebP")
 
 
 def to_out(row: Announcement) -> AnnouncementOut:
@@ -56,8 +72,28 @@ async def list_for_user(db: AsyncSession, user_id: str, since: int | None) -> li
     return list((await db.scalars(stmt)).all())
 
 
+async def list_sent(db: AsyncSession) -> list[Announcement]:
+    """The newest announcements, whoever they were for and ended or not."""
+    stmt = select(Announcement).order_by(Announcement.created_at.desc()).limit(MAX_RETURNED)
+    return list((await db.scalars(stmt)).all())
+
+
+async def image_url(db: AsyncSession, user_id: str, announcement_id: uuid.UUID) -> str | None:
+    """Where to download the picture, or None when this account has no such picture."""
+    row = await db.scalar(
+        select(Announcement).where(
+            Announcement.id == announcement_id,
+            or_(Announcement.user_id == uuid.UUID(user_id), Announcement.user_id.is_(None)),
+        )
+    )
+    if row is None or "image" not in row.data:
+        return None
+    return s3.generate_presigned_get(image_key(row.id))
+
+
 async def create(db: AsyncSession, body: AnnouncementCreateRequest) -> Announcement:
-    """Write one announcement. Raises ``ValueError`` if it names an unknown user."""
+    """Write one announcement. Raises ``ValueError`` if it names an unknown user or
+    carries a file that is not a picture."""
     target: uuid.UUID | None = None
     if body.user_id:
         try:
@@ -68,13 +104,22 @@ async def create(db: AsyncSession, body: AnnouncementCreateRequest) -> Announcem
             raise ValueError("No such user")
 
     now = _now_ms()
+    announcement_id = uuid.uuid4()
+    data = dict(body.data)
+    if body.level != "normal":
+        data["level"] = body.level
+    if body.details:
+        data["details"] = body.details
+    if body.image:
+        data["image"] = _image_type(body.image)
+        await run_in_threadpool(s3.put_object, image_key(announcement_id), data["image"], body.image)
     row = Announcement(
-        id=uuid.uuid4(),
+        id=announcement_id,
         user_id=target,
         kind=body.kind,
         title=body.title,
         body=body.body,
-        data=body.data,
+        data=data,
         created_at=now,
         expires_at=now + body.ttl_ms if body.ttl_ms else None,
     )
@@ -94,6 +139,9 @@ async def remove(db: AsyncSession, announcement_id: str) -> bool:
     row = await db.scalar(select(Announcement).where(Announcement.id == target))
     if not row:
         return False
+    has_image = "image" in row.data
     await db.delete(row)
     await db.commit()
+    if has_image:
+        await run_in_threadpool(s3.delete_object, image_key(target))
     return True

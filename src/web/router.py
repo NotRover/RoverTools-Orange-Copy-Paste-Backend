@@ -22,7 +22,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from starlette.types import Scope
 
 from src.config import settings
 from src.limiter import limiter
@@ -58,6 +60,28 @@ _CSP = (
 def _render(title: str, body: str) -> HTMLResponse:
     page = _SHELL.replace("__TITLE__", html.escape(title)).replace("__BODY__", body)
     return HTMLResponse(page, headers={"Content-Security-Policy": _CSP})
+
+
+class _Dashboard(StaticFiles):
+    """The admin dashboard: plain files with no build step. They hold no data and no
+    secret. Everything they show comes from the admin API, which decides who may see it.
+
+    The policy allows our own files, the API, and Supabase for sign-in. No inline script,
+    so text from an account can never run as code.
+    """
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+            f"connect-src 'self' {settings.supabase_url.rstrip('/')}; "
+            "form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+        )
+        response.headers["Cache-Control"] = "no-cache"  # a deploy must not leave half of an old page
+        return response
+
+
+dashboard = _Dashboard(directory=Path(__file__).parent / "dashboard", html=True)
 
 
 @router.get("/join/{code}", response_class=HTMLResponse)
