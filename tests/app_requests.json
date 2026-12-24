@@ -46,8 +46,8 @@
       ]
     ]
   },
-  "note": "Requests made by src/vault with repeatable random bytes. Replay the steps in order against an empty database. Before step 1: create the four accounts with one device each, turn v3 on, and insert the space with its owner and the members and approval policy given under `space`. Paths leave out the API prefix. `expect` is the HTTP status, and for a push also what becomes of its one entry. {request} is the id of the pending join request the actor sees. Steps without a body are ordinary requests that need no vault. Times in the signed objects are from November 2023. All keys are test keys: account n has the master key and the id of 16 or 32 bytes n.",
-  "space": {
+  "note": "Requests made by src/vault with repeatable random bytes. Replay the steps in order against an empty database. Before step 1: create the four accounts with one device each, turn v3 on, and insert the group with its owner and the members and approval policy given under `group`. Paths leave out the API prefix. `expect` is the HTTP status, and for a push also what becomes of its one entry. {request} is the id of the pending join request the actor sees. Steps without a body are ordinary requests that need no vault. Times in the signed objects are from November 2023. All keys are test keys: account n has the master key and the id of 16 or 32 bytes n.",
+  "group": {
     "id": "51515151-5151-5151-5151-515151515151",
     "members": [
       "bob",
@@ -134,7 +134,7 @@
       },
       "method": "POST",
       "n": 5,
-      "path": "/spaces/51515151-5151-5151-5151-515151515151/chain"
+      "path": "/groups/51515151-5151-5151-5151-515151515151/chain"
     },
     {
       "about": "pins, revision 1",
@@ -195,7 +195,7 @@
             "record": "AwUBAQEBAQEBAQEBAQEBAQEBEl6pf42tzPtTUZT25HPw+/y8fV+Ri0ZTqMPvl72AOHYoKCgoKCgoKCgoKCgoKCgoAQEAAAGLz+Vr6AAAAYvP5WvoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD6BI3Mdn4bcs8oYQjMI4Ny0Y/DcVHJSXifv8hPeHSlSL/yEP8lbXUBcq0ruYw976lKNuypkb3l3by/n3qTZHI7D9Q4Y2rsmy1evhvMJJzkXByWdV5b2OKvb8RoDdDt+mWY1w8Qn+rXNgsk+cHvg6Ttk6GCgKM3D8l0nVZ98XgRBXGYNZcZnrA784ioJjXLYbJ+z6WtmtJG1ey5gtPSmzQJ",
             "removals": {},
             "shares": {},
-            "space_ids": [],
+            "group_ids": [],
             "trace_id": null,
             "updated_at": 1700000001000,
             "wrapped_keys": "{\"personal\":\"AwejSGIaUncJp9OnHuzgz+gBy74ocNYEkLVHHZCmEeKvngpfnPS5Vm5GtF5lfIujx961sXvoCxqpmqBW4Ao=\"}"
@@ -231,7 +231,7 @@
             "record": "AwUBAQEBAQEBAQEBAQEBAQEBEl6pf42tzPtTUZT25HPw+/y8fV+Ri0ZTqMPvl72AOHYoKCgoKCgoKCgoKCgoKCgoAQEAAAGLz+Vr6AAAAYvP5WvoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD6BI3Mdn4bcs8oYQjMI4Ny0Y/DcVHJSXifv8hPeHSlSL/yEP8lbXUBcq0ruYw976lKNuypkb3l3by/n3qTZHI7D9Q4Y2rsmy1evhvMJJzkXByWdV5b2OKvb8RoDdDt+mWY1w8Qn+rXNgsk+cHvg6Ttk6GCgKM3D8l0nVZ98XgRBXGYNZcZnrA784ioJjXLYbJ+z6WtmtJG1ey5gtPSmzQJ",
             "removals": {},
             "shares": {},
-            "space_ids": [],
+            "group_ids": [],
             "trace_id": null,
             "updated_at": 1700000001000,
             "wrapped_keys": "{\"personal\":\"AwejSGIaUncJp9OnHuzgz+gBy74ocNYEkLVHHZCmEeKvngpfnPS5Vm5GtF5lfIujx961sXvoCxqpmqBW4Ao=\"}"
@@ -267,7 +267,7 @@
             "record": "AwUBAQEBAQEBAQEBAQEBAQEBEl6pf42tzPtTUZT25HPw+/y8fV+Ri0ZTqMPvl72AOHYoKCgoKCgoKCgoKCgoKCgoAQEAAAGLz+Vr6AAAAYvP5W/QAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAU1xHrLvYAEsujwCE01o2+DkKE7GR5eW3VHVLlOzOmjEohqMs6UaQm2ERZWPNYW8rWYsblY2zCm4iliFgmFobKBy2zdZdS+Kb18TnYpeybBsCuiSu1haz7UEe7fJmt4Ia2SbfjmAxisWOS6GXCnVRmlamHmII5gIDV2+xdbcsBDARd/qkd/dwVUKf/yUWXeVrKM3Ebjc/QshwaxfS3PHkO",
             "removals": {},
             "shares": {},
-            "space_ids": [],
+            "group_ids": [],
             "trace_id": null,
             "updated_at": 1700000002000,
             "wrapped_keys": "{\"personal\":\"Aweu0rgkX9yKzEXtpRr+TsRqfwV0Uki7LHMSLCxg23eMxV8wBGDyvmT6f2hgFkgcHyPqRYFrw7jovyBTK90=\"}"
@@ -303,7 +303,7 @@
             "record": "AwUBAQEBAQEBAQEBAQEBAQEBEl6pf42tzPtTUZT25HPw+/y8fV+Ri0ZTqMPvl72AOHYoKCgoKCgoKCgoKCgoKCgoAQEAAAGLz+Vr6AAAAYvP5WvoAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAiv4ZofhWokWXWRJZ9Akk8wOmIOGqcb4qbhMglQF9XZ0FDtpfUpq3T6Hj6b1b6X7J8NHU6mW9ZSn5WwBzm/e7u1skdKiDUTDrog+r61oiepsZsmG1JJHRcVsbWGDquYbf3ftValp8fQ9KbvedvTxsh6ChNJPhuNOEl8duZF2JNinZrhOmt+P0XI/lRvDhCvP0Y74j5FDoqcyS1JIL9JNcP",
             "removals": {},
             "shares": {},
-            "space_ids": [],
+            "group_ids": [],
             "trace_id": null,
             "updated_at": 1700000001000,
             "wrapped_keys": "{\"personal\":\"AwdC8opGA5+JTToBedB3AouqsSgoAGA43IC5thrH1f32o+PHQFde4KcZE9SXemagCQlIm4b9keU+Us3pDg4=\"}"
@@ -339,7 +339,7 @@
             "record": "AwUBAQEBAQEBAQEBAQEBAQEBEl6pf42tzPtTUZT25HPw+/y8fV+Ri0ZTqMPvl72AOHYoKCgoKCgoKCgoKCgoKCgoAQEAAAGLz+Vr6AAAAYvP5WvoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD6BI3Mdn4bcs8oYQjMI4Ny0Y/DcVHJSXifv8hPeHSlSL/yEP8lbXUBcq0ruYw976lKNuypkb3l3by/n3qTZHI7D9Q4Y2rsmy1evhvMJJzkXByWdV5b2OKvb8RoDdDt+mWY1w8Qn+rXNgsk+cHvg6Ttk6GCgKM3D8l0nVZ98XgRBXGYNZcZnrA784ioJjXLYbJ+z6WtmtJG1ey5gtPSmzQJ",
             "removals": {},
             "shares": {},
-            "space_ids": [],
+            "group_ids": [],
             "trace_id": null,
             "updated_at": 1700000001000,
             "wrapped_keys": "{\"personal\":\"AwejSGIaUncJp9OnHuzgz+gBy74ocNYEkLVHHZCmEeKvngpfnPS5Vm5GtF5lfIujx961sXvoCxqpmqBW4Ao=\"}"
@@ -377,7 +377,7 @@
             "shares": {
               "51515151-5151-5151-5151-515151515151": "AwgBAQEBAQEBAQEBAQEBAQEBEl6pf42tzPtTUZT25HPw+/y8fV+Ri0ZTqMPvl72AOHZRUVFRUVFRUVFRUVFRUVFRAAAAASgoKCgoKCgoKCgoKCgoKCgBXKXufU+YRE5KErozgUjiTRNkkPKDHugmJoNWyFAvRMgAAAGLz+VzuBZkpuDqEtI0tJEdAcT3o2sKDLzHmeBPoR7TL4NZxwscZ8HzDi5gtAv4Ki2vFiuDbDdAcy/SCG6spkkGAZultyFEDNgc5jWqxlzV52atzIy/QBLBlKFuEic9vQ6PoFQqoXi57SZJJi45Ehiuq+DJVPRz8ozyA4UkE4oZgAs="
             },
-            "space_ids": [
+            "group_ids": [
               "51515151-5151-5151-5151-515151515151"
             ],
             "trace_id": null,
@@ -417,7 +417,7 @@
               "51515151-5151-5151-5151-515151515151": "AwkBAQEBAQEBAQEBAQEBAQEBEl6pf42tzPtTUZT25HPw+/y8fV+Ri0ZTqMPvl72AOHZRUVFRUVFRUVFRUVFRUVFRAQEBAQEBAQEBAQEBAQEBARJeqX+Nrcz7U1GU9uRz8Pv8vH1fkYtGU6jD75e9gDh2KCgoKCgoKCgoKCgoKCgoKAEAAAGLz+V3oAAAAYvP5XegxQs/RSdUK5XNUkgSP9YmsU0csR9U1SXwcCsJTw2k7KYxtjX1lmLnaaYNyyoH8XP+Z722Z+lCPU5hjJHRFucVBw=="
             },
             "shares": {},
-            "space_ids": [],
+            "group_ids": [],
             "trace_id": null,
             "updated_at": 1700000004000,
             "wrapped_keys": "{\"personal\":\"AweqLJyde+vEsWZWR6pC5vPgBQy0TCDT2NiM+nF5Ab0QOjdXLfYdGey42Sco2IS6rF9B1/Ovi08ktISPA0A=\"}"
@@ -455,7 +455,7 @@
             "shares": {
               "51515151-5151-5151-5151-515151515151": "AwgBAQEBAQEBAQEBAQEBAQEBEl6pf42tzPtTUZT25HPw+/y8fV+Ri0ZTqMPvl72AOHZRUVFRUVFRUVFRUVFRUVFRAAAAASgoKCgoKCgoKCgoKCgoKCgBPHrrrZ1OH+dWFJfyu4V229GNgnmllLlgyGGJIkpVJAUAAAGLz+V7iGozn/be/G5zzxfeo+byk2LV7n7jtQLjK+ih3mTuK9jdWH+r05bQn9reMKQ/ObEwSvFhrVsa+fC/klzCARawC6TvLep6y3p51ZxmNEh81lxgpXcKINM+/CYteQuOU0RvItMQNYhEgbv52Wip0NvCrBjfepqiU6RmKwFYywo="
             },
-            "space_ids": [
+            "group_ids": [
               "51515151-5151-5151-5151-515151515151"
             ],
             "trace_id": null,
@@ -495,7 +495,7 @@
             "shares": {
               "51515151-5151-5151-5151-515151515151": "AwgBAQEBAQEBAQEBAQEBAQEBEl6pf42tzPtTUZT25HPw+/y8fV+Ri0ZTqMPvl72AOHZRUVFRUVFRUVFRUVFRUVFRAAAAASkpKSkpKSkpKSkpKSkpKSkC2YSS47i4CX3f3zvb0GNlVG5BpvjyL2oWXXpqa5BtD84AAAGLz+V/cCILL40+Cf+rj+s0mtmMit+08LH/0SVp/XiCqbUtJFBpv9sdEVCxmL2SQwQavXbvFQTrKDrngK/lJqaHE5EHGo44RaAIXI2COK7dWKJuXDCO2Ej7R3v75t6k+hrBUde5s+3UmfbJXpuLU97ISDGLR+G4yia3Ru0LE8eUXQM="
             },
-            "space_ids": [
+            "group_ids": [
               "51515151-5151-5151-5151-515151515151"
             ],
             "trace_id": null,
@@ -535,7 +535,7 @@
             "shares": {
               "51515151-5151-5151-5151-515151515151": "AwgCAgICAgICAgICAgICAgICxzGNkFDKf7QOYc//ZuGju3oGh66tHqFWNCukjAlkgDhRUVFRUVFRUVFRUVFRUVFRAAAAASoqKioqKioqKioqKioqKioB8e0t4rxYxTiOSjTKdaAuN1WJQH8ego0KBtebhuVeV7UAAAGLz+Vr6F4BloosZqsqD7f1LnNbhNgdKIPRSrcU93hDlhRrp9eNMh3v98zBwrPQgpXnFwAJ6K8G9o+VvC4VC0seaXZzCM1m1e3MrLBt34y2YluJETs4iPaqQSAZ6xRIbNWJL/2VcxIqint7mk+l6VL3MFIuE/1UHxQYE7ky+kK0nww="
             },
-            "space_ids": [
+            "group_ids": [
               "51515151-5151-5151-5151-515151515151"
             ],
             "trace_id": null,
@@ -564,7 +564,7 @@
       },
       "method": "POST",
       "n": 19,
-      "path": "/spaces/51515151-5151-5151-5151-515151515151/entries/2a2a2a2a-2a2a-2a2a-2a2a-2a2a2a2a2a2a/remove"
+      "path": "/groups/51515151-5151-5151-5151-515151515151/entries/2a2a2a2a-2a2a-2a2a-2a2a-2a2a2a2a2a2a/remove"
     },
     {
       "about": "bob shares it again",
@@ -588,7 +588,7 @@
             "shares": {
               "51515151-5151-5151-5151-515151515151": "AwgCAgICAgICAgICAgICAgICxzGNkFDKf7QOYc//ZuGju3oGh66tHqFWNCukjAlkgDhRUVFRUVFRUVFRUVFRUVFRAAAAASoqKioqKioqKioqKioqKioBwBNL+DoodWpgIQ5r84/LrKkr6JnNh18dLfsKxc3XBskAAAGLz+WHQPCFM93u2pkWIqcdXanXYo3BqFiJblOmYiIdrOhjyfdGMDgkTAimcUdqhpt2BUy6mc/3X6223KdRSddPq59kBuNAw4kzTRB/E4bDFwxEql+LrZI6i/7e48ZmN2GwP7Z1oXw63mo2+7JvSecwsfGTv/Y8z+adNsQ7Ld+IyQs="
             },
-            "space_ids": [
+            "group_ids": [
               "51515151-5151-5151-5151-515151515151"
             ],
             "trace_id": null,
@@ -621,7 +621,7 @@
       },
       "method": "POST",
       "n": 21,
-      "path": "/spaces/51515151-5151-5151-5151-515151515151/comments"
+      "path": "/groups/51515151-5151-5151-5151-515151515151/comments"
     },
     {
       "about": "the same comment again: comment_exists",
@@ -638,7 +638,7 @@
       },
       "method": "POST",
       "n": 22,
-      "path": "/spaces/51515151-5151-5151-5151-515151515151/comments"
+      "path": "/groups/51515151-5151-5151-5151-515151515151/comments"
     },
     {
       "about": "dave asks to join with the invite code",
@@ -649,7 +649,7 @@
       },
       "method": "POST",
       "n": 23,
-      "path": "/spaces/join"
+      "path": "/groups/join"
     },
     {
       "about": "bob lets dave in",
@@ -665,7 +665,7 @@
       },
       "method": "POST",
       "n": 24,
-      "path": "/spaces/51515151-5151-5151-5151-515151515151/join-requests/{request}/approve"
+      "path": "/groups/51515151-5151-5151-5151-515151515151/join-requests/{request}/approve"
     },
     {
       "about": "list 2: dave is listed; same key",
@@ -679,7 +679,7 @@
       },
       "method": "POST",
       "n": 25,
-      "path": "/spaces/51515151-5151-5151-5151-515151515151/chain"
+      "path": "/groups/51515151-5151-5151-5151-515151515151/chain"
     },
     {
       "about": "the owner removes carol",
@@ -690,7 +690,7 @@
       },
       "method": "DELETE",
       "n": 26,
-      "path": "/spaces/51515151-5151-5151-5151-515151515151/members/03030303-0303-0303-0303-030303030303"
+      "path": "/groups/51515151-5151-5151-5151-515151515151/members/03030303-0303-0303-0303-030303030303"
     },
     {
       "about": "list 3: without carol; key 2",
@@ -717,7 +717,7 @@
       },
       "method": "POST",
       "n": 27,
-      "path": "/spaces/51515151-5151-5151-5151-515151515151/chain"
+      "path": "/groups/51515151-5151-5151-5151-515151515151/chain"
     },
     {
       "about": "bob seals under key 1",
@@ -741,7 +741,7 @@
             "shares": {
               "51515151-5151-5151-5151-515151515151": "AwgCAgICAgICAgICAgICAgICxzGNkFDKf7QOYc//ZuGju3oGh66tHqFWNCukjAlkgDhRUVFRUVFRUVFRUVFRUVFRAAAAASsrKysrKysrKysrKysrKysB+lLxR62s/GeSgtO/7fx6CKk0XCQdG1VeFD/bbuXy4IMAAAGLz+WLKBFhRUEkZFhqCOa6r9cgB85OV8TCOrgMpHms/K+FVNQljwaYRMD8Ij/ZuWVahjpCDYMFpRUfKvhJ16IHwoJB+lUxGZ8OGV3iN9aW7EYmBySFROsHjtLhPy1S0MPXL4OQu778GXON+8mE3Q1GW/dYii4/z7P/0NZn1alD8wE="
             },
-            "space_ids": [
+            "group_ids": [
               "51515151-5151-5151-5151-515151515151"
             ],
             "trace_id": null,
@@ -752,7 +752,7 @@
       },
       "by": "bob",
       "expect": {
-        "entry": "stale_space_key",
+        "entry": "stale_group_key",
         "status": 200
       },
       "method": "POST",
@@ -781,7 +781,7 @@
             "shares": {
               "51515151-5151-5151-5151-515151515151": "AwgCAgICAgICAgICAgICAgICxzGNkFDKf7QOYc//ZuGju3oGh66tHqFWNCukjAlkgDhRUVFRUVFRUVFRUVFRUVFRAAAAAisrKysrKysrKysrKysrKysBo0bYJI0l321LCE3l4xY6tO7qZmghDZjrBVECTumAFDkAAAGLz+WPENCPm9YYyV6HuKEqb4e6apkneWeDQWMLhmjgAYQ03Hjvuq2gkaWcD84xcghsi8vAKAi4IxI099BW8zDETRH4rsOzJ7lBLAg/tHjVUnFWjl5bnjIGIE43AGnHVevzjTD9gbJx2NOQv1CqTfcQXTxy4kY8fUoZVOmADX4Kuww="
             },
-            "space_ids": [
+            "group_ids": [
               "51515151-5151-5151-5151-515151515151"
             ],
             "trace_id": null,
@@ -819,7 +819,7 @@
       },
       "method": "POST",
       "n": 30,
-      "path": "/spaces/51515151-5151-5151-5151-515151515151/wraps"
+      "path": "/groups/51515151-5151-5151-5151-515151515151/wraps"
     },
     {
       "about": "delete",
@@ -841,7 +841,7 @@
             "record": "AwYBAQEBAQEBAQEBAQEBAQEBEl6pf42tzPtTUZT25HPw+/y8fV+Ri0ZTqMPvl72AOHYoKCgoKCgoKCgoKCgoKCgoAQEAAAGLz+Vr6AAAAYvP5YdAAAAAAAAAAAUAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABaViie1cP0uke0F5bX/mnXdTYikxlKffevWpISIvs08wO/NbO3daJ/CoApjEwH7zA9ZcSh48erdZ/aQztv3MsO",
             "removals": {},
             "shares": {},
-            "space_ids": [
+            "group_ids": [
               "51515151-5151-5151-5151-515151515151"
             ],
             "trace_id": null,

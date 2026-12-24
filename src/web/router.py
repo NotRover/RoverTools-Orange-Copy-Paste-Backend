@@ -1,7 +1,7 @@
 """Human-facing routes.
 
 Everything else this service serves is JSON for the desktop app. ``/join/{code}``
-is here because a space invite has to survive being pasted into an email or a chat
+is here because a group invite has to survive being pasted into an email or a chat
 window, where an ``orange://`` URL is stripped or ignored: it shows what the link
 is for, hands it to the app through the deep-link scheme, and offers a download
 when the app is not installed. It touches no database row, so it paints on the
@@ -28,7 +28,7 @@ from starlette.types import Scope
 
 from src.config import settings
 from src.limiter import limiter
-from src.spaces import service as spaces_service
+from src.groups import service as groups_service
 
 router = APIRouter(tags=["web"], include_in_schema=False)
 
@@ -87,16 +87,16 @@ dashboard = _Dashboard(directory=Path(__file__).parent / "dashboard", html=True)
 @router.get("/join/{code}", response_class=HTMLResponse)
 @limiter.limit("60/minute")
 async def join_page(request: Request, code: str) -> HTMLResponse:
-    """Space invite landing page.
+    """Group invite landing page.
 
-    Answers 200 for any well-formed code, whether or not a space holds it: the
+    Answers 200 for any well-formed code, whether or not a group holds it: the
     lookup would be a way to enumerate codes, and the app reports an unknown code
     far more usefully than this page could.
     """
-    normalized = spaces_service.normalize_invite_code(code)
+    normalized = groups_service.normalize_invite_code(code)
     # Percent-encoded for the URL, then escaped for the attribute it sits in.
     deep_link = html.escape(f"orange://join?code={quote(normalized, safe='')}", quote=True)
-    body = _JOIN.replace("__CODE__", html.escape(spaces_service.format_invite_code(normalized))).replace(
+    body = _JOIN.replace("__CODE__", html.escape(groups_service.format_invite_code(normalized))).replace(
         "__DEEP_LINK__", deep_link
     )
     return _render("Join a group in Orange Copy Paste", body)
@@ -133,5 +133,5 @@ def join_url(invite_code: str) -> str:
     already holds the dashed display form gets the same URL as one holding the raw
     code.
     """
-    code = spaces_service.format_invite_code(spaces_service.normalize_invite_code(invite_code))
+    code = groups_service.format_invite_code(groups_service.normalize_invite_code(invite_code))
     return f"{settings.public_base_url.rstrip('/')}/join/{code}"

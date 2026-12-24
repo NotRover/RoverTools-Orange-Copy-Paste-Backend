@@ -17,22 +17,22 @@ from src import signed_objects as objects
 from src.auth.models import Profile
 from src.keys import service as keys
 from src.signed_objects import BadObject
-from src.spaces.models import (
-    Space,
-    SpaceComment,
-    SpaceEntryRemoval,
-    SpaceInvite,
-    SpaceJoinRequest,
-    SpaceMembership,
+from src.groups.models import (
+    Group,
+    GroupComment,
+    GroupEntryRemoval,
+    GroupInvite,
+    GroupJoinRequest,
+    GroupMembership,
 )
-from src.spaces.schemas_v1 import (
+from src.groups.schemas_v1 import (
     CommentCountOut,
     CreateCommentRequest,
-    CreateSpaceRequest,
+    CreateGroupRequest,
     DistributeKeysRequest,
     MemberOut,
-    SpaceOut,
-    UpdateSpaceRequest,
+    GroupOut,
+    UpdateGroupRequest,
 )
 from src.sync.models import SyncEntry
 from src.tracing.models import SyncAction
@@ -41,7 +41,7 @@ _INVITE_TTL_HOURS = 72
 
 # Human-typeable invite alphabet: no I/L/O/0/1, so a code survives being read
 # aloud or retyped from a screenshot. 8 chars of 31 symbols ≈ 8.5e11 codes —
-# ample for short-lived, rate-limited, single-space secrets.
+# ample for short-lived, rate-limited, single-group secrets.
 _CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 _CODE_LENGTH = 8
 
@@ -76,11 +76,11 @@ def format_invite_code(code: str) -> str:
     return code
 
 
-def may_approve(s: Space, role: str | None) -> bool:
+def may_approve(s: Group, role: str | None) -> bool:
     """Who may answer the door: the owner always, members if the owner said so.
 
     `role` is None for a caller who is not a member at all. One function, one
-    definition - `SpaceOut.i_can_approve` is this call, which is why no client
+    definition - `GroupOut.i_can_approve` is this call, which is why no client
     re-implements the rule and none of them can disagree with the server.
     """
     if role is None:
@@ -88,11 +88,11 @@ def may_approve(s: Space, role: str | None) -> bool:
     return role == "owner" or s.members_can_approve
 
 
-async def create_space(db: AsyncSession, user_id: str, req: CreateSpaceRequest) -> tuple[Space, str]:
+async def create_group(db: AsyncSession, user_id: str, req: CreateGroupRequest) -> tuple[Group, str]:
     uid = uuid.UUID(user_id)
     invite_code = new_invite_code()
 
-    space = Space(
+    group = Group(
         owner_id=uid,
         name=req.name,
         invite_code=invite_code,
@@ -100,72 +100,72 @@ async def create_space(db: AsyncSession, user_id: str, req: CreateSpaceRequest) 
         share_history=req.share_history,
         created_at=_now_ms(),
     )
-    db.add(space)
+    db.add(group)
     await db.flush()
 
-    membership = SpaceMembership(
-        space_id=space.id,
+    membership = GroupMembership(
+        group_id=group.id,
         user_id=uid,
         role="owner",
-        # The owner always sees the full space history — they authored it.
+        # The owner always sees the full group history — they authored it.
         history_from_ts=None,
         joined_at=_now_ms(),
     )
     db.add(membership)
     await db.commit()
-    await db.refresh(space)
-    return space, invite_code
+    await db.refresh(group)
+    return group, invite_code
 
 
-async def list_spaces(db: AsyncSession, redis: Redis, user_id: str) -> list[SpaceOut]:
+async def list_groups(db: AsyncSession, redis: Redis, user_id: str) -> list[GroupOut]:
     uid = uuid.UUID(user_id)
-    memberships = await db.scalars(select(SpaceMembership).where(SpaceMembership.user_id == uid))
-    space_ids = [m.space_id for m in memberships.all()]
+    memberships = await db.scalars(select(GroupMembership).where(GroupMembership.user_id == uid))
+    group_ids = [m.group_id for m in memberships.all()]
 
     out = []
-    for sid in space_ids:
-        s = await db.scalar(select(Space).where(Space.id == sid))
+    for sid in group_ids:
+        s = await db.scalar(select(Group).where(Group.id == sid))
         if s:
-            out.append(await _space_to_out(db, redis, s, uid))
+            out.append(await _group_to_out(db, redis, s, uid))
     return out
 
 
-async def get_space(db: AsyncSession, redis: Redis, space_id: uuid.UUID, user_id: str) -> SpaceOut:
+async def get_group(db: AsyncSession, redis: Redis, group_id: uuid.UUID, user_id: str) -> GroupOut:
     uid = uuid.UUID(user_id)
-    s = await db.scalar(select(Space).where(Space.id == space_id))
+    s = await db.scalar(select(Group).where(Group.id == group_id))
     if not s:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Space not found")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
 
     member = await db.scalar(
-        select(SpaceMembership).where(SpaceMembership.space_id == space_id, SpaceMembership.user_id == uid)
+        select(GroupMembership).where(GroupMembership.group_id == group_id, GroupMembership.user_id == uid)
     )
     if not member:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not a member")
 
-    return await _space_to_out(db, redis, s, uid)
+    return await _group_to_out(db, redis, s, uid)
 
 
-async def _space_to_out(
-    db: AsyncSession, redis: Redis, s: Space, requesting_user_id: uuid.UUID
-) -> SpaceOut:
+async def _group_to_out(
+    db: AsyncSession, redis: Redis, s: Group, requesting_user_id: uuid.UUID
+) -> GroupOut:
     # Include each member's identity public key so the owner's client can wrap the
-    # Space Key for them, and a live presence snapshot so member lists can show
+    # Group Key for them, and a live presence snapshot so member lists can show
     # who is reachable. Only public key material is exposed — never the wrapped
     # keyrings themselves, which are per-member secrets.
     rows = (
         await db.execute(
             select(
-                SpaceMembership,
+                GroupMembership,
                 Profile.identity_pubkey,
                 Profile.display_name,
                 Profile.avatar_url,
             )
-            .outerjoin(Profile, Profile.id == SpaceMembership.user_id)
-            .where(SpaceMembership.space_id == s.id)
+            .outerjoin(Profile, Profile.id == GroupMembership.user_id)
+            .where(GroupMembership.group_id == s.id)
         )
     ).all()
-    # One batched presence read for the whole space, not one per member: this
-    # runs for every space in a list, and a snapshot is never worth a round trip
+    # One batched presence read for the whole group, not one per member: this
+    # runs for every group in a list, and a snapshot is never worth a round trip
     # per person. An unreachable presence store reports everyone offline rather
     # than failing a list Postgres already answered in full.
     online = await rt.presence_for_users(redis, [str(m.user_id) for m, _, _, _ in rows])
@@ -177,7 +177,7 @@ async def _space_to_out(
             role=m.role,
             joined_at=m.joined_at,
             identity_pubkey=pubkey,
-            has_space_key=m.wrapped_space_keys is not None,
+            has_group_key=m.wrapped_group_keys is not None,
             ring_key_number=m.ring_key_number,
             online=str(m.user_id) in online,
         )
@@ -192,11 +192,11 @@ async def _space_to_out(
         pending = (
             await db.scalar(
                 select(func.count())
-                .select_from(SpaceJoinRequest)
-                .where(SpaceJoinRequest.space_id == s.id, SpaceJoinRequest.status == "pending")
+                .select_from(GroupJoinRequest)
+                .where(GroupJoinRequest.group_id == s.id, GroupJoinRequest.status == "pending")
             )
         ) or 0
-    return SpaceOut(
+    return GroupOut(
         id=s.id,
         owner_id=s.owner_id,
         name=s.name,
@@ -207,7 +207,7 @@ async def _space_to_out(
         color=s.color,
         created_at=s.created_at,
         members=members,
-        my_wrapped_space_keys=mine.wrapped_space_keys if mine else None,
+        my_wrapped_group_keys=mine.wrapped_group_keys if mine else None,
         my_wrapped_by=mine.wrapped_by if mine else None,
         key_fingerprint=s.key_fingerprint,
         key_number=s.key_number,
@@ -219,29 +219,29 @@ async def _space_to_out(
     )
 
 
-async def update_space(
-    db: AsyncSession, space_id: uuid.UUID, requesting_user_id: str, req: UpdateSpaceRequest
-) -> tuple[Space, bool, bool]:
-    """Change a space's owner-only settings: history policy, approval policy,
+async def update_group(
+    db: AsyncSession, group_id: uuid.UUID, requesting_user_id: str, req: UpdateGroupRequest
+) -> tuple[Group, bool, bool]:
+    """Change a group's owner-only settings: history policy, approval policy,
     and its tile (icon and colour).
 
-    Returns the space, whether this call opened the back catalogue, and whether
+    Returns the group, whether this call opened the back catalogue, and whether
     the tile changed. The caller uses those to decide what members need to be
-    told: to go and fetch older entries, or to redraw the space.
+    told: to go and fetch older entries, or to redraw the group.
 
     Both fields are optional and applied independently, so a client can flip one
     without having to restate the other and risk clobbering it.
 
     Turning it on clears every current member's floor as well as setting the
     policy for future joiners: an owner who says "share the history" means the
-    people already in the space, and they are the only ones who were stuck.
+    people already in the group, and they are the only ones who were stuck.
     Turning it off leaves existing floors alone - a member who can already read
     the history keeps it, and revoking that is not something a pull filter could
     enforce anyway once the entries are on their device.
     """
-    s = await db.scalar(select(Space).where(Space.id == space_id))
+    s = await db.scalar(select(Group).where(Group.id == group_id))
     if not s:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Space not found")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
     if s.owner_id != uuid.UUID(requesting_user_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the owner can change this")
 
@@ -263,16 +263,16 @@ async def update_space(
     if req.share_history:
         floored = list(
             await db.scalars(
-                select(SpaceMembership.user_id).where(
-                    SpaceMembership.space_id == space_id,
-                    SpaceMembership.history_from_ts.is_not(None),
+                select(GroupMembership.user_id).where(
+                    GroupMembership.group_id == group_id,
+                    GroupMembership.history_from_ts.is_not(None),
                 )
             )
         )
         if floored:
             await db.execute(
-                update(SpaceMembership)
-                .where(SpaceMembership.space_id == space_id, SpaceMembership.history_from_ts.is_not(None))
+                update(GroupMembership)
+                .where(GroupMembership.group_id == group_id, GroupMembership.history_from_ts.is_not(None))
                 .values(history_from_ts=None)
             )
     opened = bool(floored)
@@ -283,9 +283,9 @@ async def update_space(
 
 async def add_membership(
     db: AsyncSession,
-    s: Space,
+    s: Group,
     uid: uuid.UUID,
-    wrapped_space_keys: str | None = None,
+    wrapped_group_keys: str | None = None,
     wrapped_by: uuid.UUID | None = None,
     admission: tuple[str, str] | None = None,
 ) -> None:
@@ -294,25 +294,25 @@ async def add_membership(
     existing member sees). Shared by the invite-code join and the
     addressed-invite accept paths.
 
-    `wrapped_space_keys` is the accept path handing over a ring the inviter
-    wrapped before this member existed in the space. Setting it here is what makes
-    a new member able to read the space the moment they join, instead of waiting
-    for somebody else's app to be running. `admission` is the same for a v3 space: the
+    `wrapped_group_keys` is the accept path handing over a ring the inviter
+    wrapped before this member existed in the group. Setting it here is what makes
+    a new member able to read the group the moment they join, instead of waiting
+    for somebody else's app to be running. `admission` is the same for a v3 group: the
     signed approval and the key wrap, both already checked.
     """
     now = _now_ms()
 
     existing = await db.scalar(
-        select(SpaceMembership).where(SpaceMembership.space_id == s.id, SpaceMembership.user_id == uid)
+        select(GroupMembership).where(GroupMembership.group_id == s.id, GroupMembership.user_id == uid)
     )
     if existing:
         return
 
-    membership = SpaceMembership(
-        space_id=s.id,
+    membership = GroupMembership(
+        group_id=s.id,
         user_id=uid,
         role="member",
-        wrapped_space_keys=wrapped_space_keys,
+        wrapped_group_keys=wrapped_group_keys,
         wrapped_by=wrapped_by,
         history_from_ts=None if s.share_history else now,
         joined_at=now,
@@ -325,25 +325,25 @@ async def add_membership(
 
 
 async def remove_member(
-    db: AsyncSession, space_id: uuid.UUID, target_user_id: uuid.UUID, requesting_user_id: str
+    db: AsyncSession, group_id: uuid.UUID, target_user_id: uuid.UUID, requesting_user_id: str
 ) -> bool:
-    """Returns whether a membership was actually deleted. Leaving a space you are
+    """Returns whether a membership was actually deleted. Leaving a group you are
     not in is a no-op, and the caller announces nothing for it."""
     rid = uuid.UUID(requesting_user_id)
-    s = await db.scalar(select(Space).where(Space.id == space_id))
+    s = await db.scalar(select(Group).where(Group.id == group_id))
     if not s:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Space not found")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
 
     is_owner = s.owner_id == rid
     is_self = target_user_id == rid
     if not is_owner and not is_self:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient permission")
     if target_user_id == s.owner_id:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Owner cannot leave; delete the space")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Owner cannot leave; delete the group")
 
     m = await db.scalar(
-        select(SpaceMembership).where(
-            SpaceMembership.space_id == space_id, SpaceMembership.user_id == target_user_id
+        select(GroupMembership).where(
+            GroupMembership.group_id == group_id, GroupMembership.user_id == target_user_id
         )
     )
     if not m:
@@ -355,40 +355,40 @@ async def remove_member(
     return True
 
 
-async def require_rekey(db: AsyncSession, s: Space) -> None:
-    """Ask the owner's app for a new Space Key. Does not commit.
+async def require_rekey(db: AsyncSession, s: Group) -> None:
+    """Ask the owner's app for a new Group Key. Does not commit.
 
     The members keep their wraps of the current key until `distribute_keys` stores
     the new one. The person who left also has that key, but the server no longer
-    serves them this space. Without the wraps, a member who restarted while the
-    owner was away could not read the space at all.
+    serves them this group. Without the wraps, a member who restarted while the
+    owner was away could not read the group at all.
     """
     s.rekey_requested_at = _now_ms()
 
 
-async def require_owned_space(db: AsyncSession, space_id: uuid.UUID, user_id: str) -> Space:
-    """The space, if the caller owns it; 404 / 403 otherwise."""
-    s = await db.scalar(select(Space).where(Space.id == space_id))
+async def require_owned_group(db: AsyncSession, group_id: uuid.UUID, user_id: str) -> Group:
+    """The group, if the caller owns it; 404 / 403 otherwise."""
+    s = await db.scalar(select(Group).where(Group.id == group_id))
     if not s:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Space not found")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
     if s.owner_id != uuid.UUID(user_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Owner only")
     return s
 
 
-async def delete_space(db: AsyncSession, space_id: uuid.UUID, user_id: str) -> None:
-    s = await require_owned_space(db, space_id, user_id)
+async def delete_group(db: AsyncSession, group_id: uuid.UUID, user_id: str) -> None:
+    s = await require_owned_group(db, group_id, user_id)
     await db.delete(s)
     await db.commit()
 
 
 async def distribute_keys(
-    db: AsyncSession, space_id: uuid.UUID, user_id: str, req: DistributeKeysRequest
+    db: AsyncSession, group_id: uuid.UUID, user_id: str, req: DistributeKeysRequest
 ) -> list[uuid.UUID]:
     """Store per-member wrapped keyrings. Returns the members actually written.
 
     Any member may hand the key over, not only the owner. Every member already
-    holds the Space Key in memory and could pass it on by other means, so
+    holds the Group Key in memory and could pass it on by other means, so
     owner-only was never a boundary against a member who wanted to leak - only
     against one who never intended to, at the cost of leaving a newcomer blocked
     whenever the owner's app was closed.
@@ -401,9 +401,9 @@ async def distribute_keys(
     has replaced that key meanwhile, nothing is written.
 
     Nor may a member overwrite a wrap somebody already holds: a non-owner writes
-    only onto a member row whose `wrapped_space_keys` is NULL, and never onto the
+    only onto a member row whose `wrapped_group_keys` is NULL, and never onto the
     owner's. Filling a gap is all a relay is for, and an overwrite is how a
-    member would swap a working ring for one that is not this space's - the
+    member would swap a working ring for one that is not this group's - the
     owner's wrap especially, since it is the owner's only copy of the ring across
     a restart. The owner may write any row. Rows the caller may not write are
     skipped, like rows for people who are not members, rather than failing the
@@ -414,13 +414,13 @@ async def distribute_keys(
     """
     uid = uuid.UUID(user_id)
     # Locked, so a member cannot relay the old key just after the owner replaced it.
-    s = await db.scalar(select(Space).where(Space.id == space_id).with_for_update())
+    s = await db.scalar(select(Group).where(Group.id == group_id).with_for_update())
     if not s:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Space not found")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
 
     caller = await db.scalar(
-        select(SpaceMembership).where(
-            SpaceMembership.space_id == space_id, SpaceMembership.user_id == uid
+        select(GroupMembership).where(
+            GroupMembership.group_id == group_id, GroupMembership.user_id == uid
         )
     )
     if not caller:
@@ -439,16 +439,16 @@ async def distribute_keys(
     written: list[uuid.UUID] = []
     for entry in req.wrapped_keyrings:
         m = await db.scalar(
-            select(SpaceMembership).where(
-                SpaceMembership.space_id == space_id,
-                SpaceMembership.user_id == entry.user_id,
+            select(GroupMembership).where(
+                GroupMembership.group_id == group_id,
+                GroupMembership.user_id == entry.user_id,
             )
         )
         if not m:
             continue
-        if not is_owner and (m.user_id == s.owner_id or m.wrapped_space_keys is not None):
+        if not is_owner and (m.user_id == s.owner_id or m.wrapped_group_keys is not None):
             continue
-        m.wrapped_space_keys = entry.wrapped_space_keys
+        m.wrapped_group_keys = entry.wrapped_group_keys
         m.wrapped_by = uid
         written.append(m.user_id)
 
@@ -456,16 +456,16 @@ async def distribute_keys(
     return written
 
 
-async def _drop_old_wraps(db: AsyncSession, s: Space) -> None:
+async def _drop_old_wraps(db: AsyncSession, s: Group) -> None:
     """Forget wraps of the key the owner just replaced. Whoever is not in the owner's
     request is then waiting, and any member with the new key can send it. The owner's
     own wrap stays: it is their only copy of the older keys across a restart."""
     await db.execute(
-        update(SpaceMembership)
-        .where(SpaceMembership.space_id == s.id, SpaceMembership.user_id != s.owner_id)
-        .values(wrapped_space_keys=None, wrapped_by=None)
+        update(GroupMembership)
+        .where(GroupMembership.group_id == s.id, GroupMembership.user_id != s.owner_id)
+        .values(wrapped_group_keys=None, wrapped_by=None)
     )
-    await db.execute(update(SpaceInvite).where(SpaceInvite.space_id == s.id).values(wrapped_space_keys=None))
+    await db.execute(update(GroupInvite).where(GroupInvite.group_id == s.id).values(wrapped_group_keys=None))
 
 
 async def next_change_ts(db: AsyncSession) -> int:
@@ -473,10 +473,10 @@ async def next_change_ts(db: AsyncSession) -> int:
     return (await db.execute(select(func.next_change_ts()))).scalar_one()
 
 
-async def record_space_removals(
+async def record_group_removals(
     db: AsyncSession,
     *,
-    space_ids: Sequence[uuid.UUID],
+    group_ids: Sequence[uuid.UUID],
     client_id: str,
     entry_type: str,
     author_id: uuid.UUID,
@@ -484,27 +484,27 @@ async def record_space_removals(
     server_ts: int,
     removal: str | None = None,
 ) -> None:
-    """Write the durable record that an entry left these spaces.
+    """Write the durable record that an entry left these groups.
 
-    **Deliberately does not commit.** Both call sites strip the space id from
+    **Deliberately does not commit.** Both call sites strip the group id from
     the entry in a transaction of their own, and the record has to land in that
     same transaction or it is not a guarantee - a commit here would open a window
-    where the entry has left the space and nothing says so, which is the exact
+    where the entry has left the group and nothing says so, which is the exact
     state this table exists to make impossible.
 
     Upsert rather than insert, against the unique index on
-    (space_id, client_id, entry_type): an entry can be shared, withdrawn,
+    (group_id, client_id, entry_type): an entry can be shared, withdrawn,
     re-shared and withdrawn again, and only the latest withdrawal is a fact
     anyone needs. `server_ts` moves forward so a device that already saw the
     first one still picks up the second.
     """
-    if not space_ids:
+    if not group_ids:
         return
-    stmt = pg_insert(SpaceEntryRemoval).values(
+    stmt = pg_insert(GroupEntryRemoval).values(
         [
             {
                 "id": uuid.uuid4(),
-                "space_id": space_id,
+                "group_id": group_id,
                 "client_id": client_id,
                 "entry_type": entry_type,
                 "author_id": author_id,
@@ -512,12 +512,12 @@ async def record_space_removals(
                 "server_ts": server_ts,
                 "removal": removal,
             }
-            for space_id in space_ids
+            for group_id in group_ids
         ]
     )
     await db.execute(
         stmt.on_conflict_do_update(
-            index_elements=["space_id", "client_id", "entry_type"],
+            index_elements=["group_id", "client_id", "entry_type"],
             set_={
                 "author_id": stmt.excluded.author_id,
                 "removed_by": stmt.excluded.removed_by,
@@ -529,45 +529,45 @@ async def record_space_removals(
 
 
 async def check_signed_removal(
-    db: AsyncSession, space_id: uuid.UUID, client_id: str, entry_type: str, user_id: str, text: str
+    db: AsyncSession, group_id: uuid.UUID, client_id: str, entry_type: str, user_id: str, text: str
 ) -> None:
     """The removal must name the item it is sent for. Whether the caller may remove it is
-    decided in `remove_entry_from_space`."""
+    decided in `remove_entry_from_group`."""
     author = await db.scalar(
         select(SyncEntry.user_id).where(
             SyncEntry.client_id == client_id, SyncEntry.entry_type == entry_type,
-            SyncEntry.space_ids.overlap([space_id]), SyncEntry.format == 3,
+            SyncEntry.group_ids.overlap([group_id]), SyncEntry.format == 3,
         ).limit(1)
     )
     try:
         gone = objects.removal(text, await keys.identity_of(db, uuid.UUID(user_id)))
     except BadObject as exc:
         raise objects.refusal(exc) from exc
-    if (gone.space_id, str(gone.item_id), gone.entry_type) != (space_id, client_id, entry_type) or (
+    if (gone.group_id, str(gone.item_id), gone.entry_type) != (group_id, client_id, entry_type) or (
         author is not None and author != gone.author
     ):
         raise objects.refusal(BadObject("a removal of something else"))
 
 
-async def remove_entry_from_space(
-    db: AsyncSession, space_id: uuid.UUID, client_id: str, entry_type: str, user_id: str, device_id: str,
+async def remove_entry_from_group(
+    db: AsyncSession, group_id: uuid.UUID, client_id: str, entry_type: str, user_id: str, device_id: str,
     signed: str | None = None,
 ) -> tuple[str, uuid.UUID]:
-    """Take a shared entry down from a space. Returns the recorded author id and the
+    """Take a shared entry down from a group. Returns the recorded author id and the
     trace id of the removal. `signed` is the v3 removal, already checked.
 
-    Two callers, one effect. The space owner may take down anything in the space
+    Two callers, one effect. The group owner may take down anything in the group
     (moderation); any current member may take down what they themselves shared
     (unsharing). Nobody else gets to touch it, and a non-member gets the same
     404 whether or not the entry is there.
 
-    Moderation, not deletion: the space id and its wrapped copy of the CEK are
-    dropped from the entry, so the space stops carrying it and future members
+    Moderation, not deletion: the group id and its wrapped copy of the CEK are
+    dropped from the entry, so the group stops carrying it and future members
     cannot decrypt it. The author's own row survives — they keep their personal
     copy, which is wrapped under their UMK and unaffected.
 
-    Pull's space arm matches on `space_ids` overlap, so a row that just lost the
-    space is invisible to members from here on. The `space:entry_removed` event
+    Pull's group arm matches on `group_ids` overlap, so a row that just lost the
+    group is invisible to members from here on. The `group:entry_removed` event
     is what tells the members already holding a copy to drop it.
 
     The returned id is the one recorded as the author, which is a choice rather
@@ -575,17 +575,17 @@ async def remove_entry_from_space(
     the comment at the selection below.
     """
     uid = uuid.UUID(user_id)
-    # One answer for every way this can miss - no such space, not a member of
+    # One answer for every way this can miss - no such group, not a member of
     # it, no such entry in it - so the route cannot be used to learn which
-    # spaces exist or what is in a space the caller cannot see.
+    # groups exist or what is in a group the caller cannot see.
     not_found = HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="That item is no longer in this group. Refresh the group to update the list.")
-    s = await db.scalar(select(Space).where(Space.id == space_id))
+    s = await db.scalar(select(Group).where(Group.id == group_id))
     if not s:
         raise not_found
     if s.owner_id != uid:
         member = await db.scalar(
-            select(SpaceMembership.user_id).where(
-                SpaceMembership.space_id == space_id, SpaceMembership.user_id == uid
+            select(GroupMembership.user_id).where(
+                GroupMembership.group_id == group_id, GroupMembership.user_id == uid
             )
         )
         if member is None:
@@ -595,7 +595,7 @@ async def remove_entry_from_space(
         select(SyncEntry).where(
             SyncEntry.client_id == client_id,
             SyncEntry.entry_type == entry_type,
-            SyncEntry.space_ids.overlap([space_id]),
+            SyncEntry.group_ids.overlap([group_id]),
         )
         .order_by(SyncEntry.id)
         # Locked before the change clock is taken; see `src/sync/sql.py`.
@@ -620,14 +620,14 @@ async def remove_entry_from_space(
     # several accounts can hold a row under one `client_id` - a client build that
     # pushed an entry it had received produced exactly that, and those rows are
     # still on the server. The owner path clears every one of them, while
-    # `space_entry_removals` has a unique index on (space_id, client_id,
+    # `group_entry_removals` has a unique index on (group_id, client_id,
     # entry_type) and therefore room for a single author. So when the rows
     # disagree, one of them has to be named.
     #
     # It used to be whichever the database returned first, which is unordered:
     # an owner removing their own item could have the removal recorded against
     # another member's row, and a client computing "did the author remove this"
-    # from `author_id == removed_by` then told the owner a space owner had
+    # from `author_id == removed_by` then told the owner a group owner had
     # moderated them. Prefer the remover's own row when there is one - the only
     # reading that is true of the person the record is about - and otherwise the
     # lowest id, so repeated calls at least agree with each other.
@@ -641,13 +641,13 @@ async def remove_entry_from_space(
     if signed is None and any(row.format == 3 for row in matched):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="unsigned_removal")
     for row in matched:
-        row.shares = {k: v for k, v in row.shares.items() if k != str(space_id)}
-        row.space_ids = [sid for sid in row.space_ids if sid != space_id]
+        row.shares = {k: v for k, v in row.shares.items() if k != str(group_id)}
+        row.group_ids = [sid for sid in row.group_ids if sid != group_id]
         try:
             keys = json.loads(row.wrapped_keys or "{}")
         except json.JSONDecodeError:
             keys = {}
-        if isinstance(keys, dict) and keys.pop(str(space_id), None) is not None:
+        if isinstance(keys, dict) and keys.pop(str(group_id), None) is not None:
             row.wrapped_keys = json.dumps(keys)
         row.server_ts = server_ts
 
@@ -656,16 +656,16 @@ async def remove_entry_from_space(
         SyncAction(
             trace_id=trace_id, at=_now_ms(), user_id=uid, device_id=uuid.UUID(device_id),
             action="unshare" if author_id == user_id else "moderate", item_id=client_id, entry_type=entry_type,
-            space_ids=[space_id], result="accepted", server_ts=server_ts, size_bytes=0,
+            group_ids=[group_id], result="accepted", server_ts=server_ts, size_bytes=0,
         )
     )
-    # Same transaction as the strip above. Pull's space arm matches on
-    # `space_ids`, so the moment that array loses the id the row is invisible to
+    # Same transaction as the strip above. Pull's group arm matches on
+    # `group_ids`, so the moment that array loses the id the row is invisible to
     # members - this row is the only thing a device that was offline at the time
     # can ever learn the removal from.
-    await record_space_removals(
+    await record_group_removals(
         db,
-        space_ids=[space_id],
+        group_ids=[group_id],
         client_id=client_id,
         entry_type=entry_type,
         author_id=uuid.UUID(author_id),
@@ -680,38 +680,38 @@ async def remove_entry_from_space(
 # ── Comments ──────────────────────────────────────────────────────────────────
 
 
-async def _require_member(db: AsyncSession, space_id: uuid.UUID, uid: uuid.UUID) -> Space:
-    """The gate every comment route shares: the space exists and this user is in it.
+async def _require_member(db: AsyncSession, group_id: uuid.UUID, uid: uuid.UUID) -> Group:
+    """The gate every comment route shares: the group exists and this user is in it.
 
     Membership is the whole permission model for reading and writing comments —
-    a space is a room, and everyone in it can talk. Who may *delete* is narrower
+    a group is a room, and everyone in it can talk. Who may *delete* is narrower
     and lives in `delete_comment`.
     """
-    s = await db.scalar(select(Space).where(Space.id == space_id))
+    s = await db.scalar(select(Group).where(Group.id == group_id))
     if not s:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Space not found")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
     member = await db.scalar(
-        select(SpaceMembership).where(SpaceMembership.space_id == space_id, SpaceMembership.user_id == uid)
+        select(GroupMembership).where(GroupMembership.group_id == group_id, GroupMembership.user_id == uid)
     )
     if not member:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not a member")
     return s
 
 
-async def _check_signed_comment(db: AsyncSession, space_id: uuid.UUID, uid: uuid.UUID, req: CreateCommentRequest) -> None:
-    key_number = await db.scalar(select(Space.key_number).where(Space.id == space_id))
+async def _check_signed_comment(db: AsyncSession, group_id: uuid.UUID, uid: uuid.UUID, req: CreateCommentRequest) -> None:
+    key_number = await db.scalar(select(Group.key_number).where(Group.id == group_id))
     with objects.refusing_bad():
         c = objects.comment(req.encrypted_body, await keys.identity_of(db, uid))
-        if (c.space_id, c.id, str(c.item_id), c.entry_type) != (space_id, req.id, req.client_id, req.entry_type):
+        if (c.group_id, c.id, str(c.item_id), c.entry_type) != (group_id, req.id, req.client_id, req.entry_type):
             raise BadObject("a comment for something else")
     if c.key_number != key_number:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="stale_space_key")
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="stale_group_key")
 
 
 async def add_comment(
-    db: AsyncSession, space_id: uuid.UUID, user_id: str, req: CreateCommentRequest
-) -> SpaceComment:
-    """Post a comment on an entry in a space.
+    db: AsyncSession, group_id: uuid.UUID, user_id: str, req: CreateCommentRequest
+) -> GroupComment:
+    """Post a comment on an entry in a group.
 
     The entry itself is not checked. A member can hold a copy of something that
     has since been taken down, and rejecting the comment then would fail the one
@@ -719,15 +719,15 @@ async def add_comment(
     is only ever read by asking for that entry's comments.
     """
     uid = uuid.UUID(user_id)
-    await _require_member(db, space_id, uid)
+    await _require_member(db, group_id, uid)
 
     if req.format == 3:
         keys.require_enabled()
-        await _check_signed_comment(db, space_id, uid, req)
-    row = SpaceComment(
+        await _check_signed_comment(db, group_id, uid, req)
+    row = GroupComment(
         id=req.id or uuid.uuid4(),
         format=req.format,
-        space_id=space_id,
+        group_id=group_id,
         client_id=req.client_id,
         entry_type=req.entry_type,
         author_id=uid,
@@ -747,40 +747,40 @@ async def add_comment(
 
 
 async def list_comments(
-    db: AsyncSession, space_id: uuid.UUID, user_id: str, client_id: str, entry_type: str
-) -> list[SpaceComment]:
+    db: AsyncSession, group_id: uuid.UUID, user_id: str, client_id: str, entry_type: str
+) -> list[GroupComment]:
     """One entry's thread, oldest first — the order it is read in."""
     uid = uuid.UUID(user_id)
-    await _require_member(db, space_id, uid)
+    await _require_member(db, group_id, uid)
     rows = await db.scalars(
-        select(SpaceComment)
+        select(GroupComment)
         .where(
-            SpaceComment.space_id == space_id,
-            SpaceComment.client_id == client_id,
-            SpaceComment.entry_type == entry_type,
+            GroupComment.group_id == group_id,
+            GroupComment.client_id == client_id,
+            GroupComment.entry_type == entry_type,
         )
-        .order_by(SpaceComment.created_at)
+        .order_by(GroupComment.created_at)
     )
     return list(rows.all())
 
 
-async def comment_counts(db: AsyncSession, space_id: uuid.UUID, user_id: str) -> list[CommentCountOut]:
-    """Every commented-on entry in the space, with its tally and newest comment.
+async def comment_counts(db: AsyncSession, group_id: uuid.UUID, user_id: str) -> list[CommentCountOut]:
+    """Every commented-on entry in the group, with its tally and newest comment.
 
-    One request per space rather than one per card: a feed of a hundred items
+    One request per group rather than one per card: a feed of a hundred items
     would otherwise open a hundred threads just to draw the chips.
     """
     uid = uuid.UUID(user_id)
-    await _require_member(db, space_id, uid)
+    await _require_member(db, group_id, uid)
     rows = await db.execute(
         select(
-            SpaceComment.client_id,
-            SpaceComment.entry_type,
+            GroupComment.client_id,
+            GroupComment.entry_type,
             func.count().label("n"),
-            func.max(SpaceComment.created_at).label("latest"),
+            func.max(GroupComment.created_at).label("latest"),
         )
-        .where(SpaceComment.space_id == space_id)
-        .group_by(SpaceComment.client_id, SpaceComment.entry_type)
+        .where(GroupComment.group_id == group_id)
+        .group_by(GroupComment.client_id, GroupComment.entry_type)
     )
     return [
         CommentCountOut(client_id=cid, entry_type=et, count=n, latest_at=latest)
@@ -789,19 +789,19 @@ async def comment_counts(db: AsyncSession, space_id: uuid.UUID, user_id: str) ->
 
 
 async def delete_comment(
-    db: AsyncSession, space_id: uuid.UUID, comment_id: uuid.UUID, user_id: str
-) -> SpaceComment:
+    db: AsyncSession, group_id: uuid.UUID, comment_id: uuid.UUID, user_id: str
+) -> GroupComment:
     """Delete a comment. Returns the row as it was, for the fan-out event.
 
-    Same two callers as taking an entry down: its author, and the space owner as
+    Same two callers as taking an entry down: its author, and the group owner as
     moderator. A hard delete rather than a tombstone — comments are never stored
     locally, so a client that was offline simply never sees it again.
     """
     uid = uuid.UUID(user_id)
-    s = await _require_member(db, space_id, uid)
+    s = await _require_member(db, group_id, uid)
 
     row = await db.scalar(
-        select(SpaceComment).where(SpaceComment.id == comment_id, SpaceComment.space_id == space_id)
+        select(GroupComment).where(GroupComment.id == comment_id, GroupComment.group_id == group_id)
     )
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Comment not found")
@@ -812,9 +812,9 @@ async def delete_comment(
         )
 
     # Detached copy: the caller needs the fields after the row is gone.
-    snapshot = SpaceComment(
+    snapshot = GroupComment(
         id=row.id,
-        space_id=row.space_id,
+        group_id=row.group_id,
         client_id=row.client_id,
         entry_type=row.entry_type,
         author_id=row.author_id,
@@ -822,6 +822,6 @@ async def delete_comment(
         wrapped_key=row.wrapped_key,
         created_at=row.created_at,
     )
-    await db.execute(sa_delete(SpaceComment).where(SpaceComment.id == comment_id))
+    await db.execute(sa_delete(GroupComment).where(GroupComment.id == comment_id))
     await db.commit()
     return snapshot

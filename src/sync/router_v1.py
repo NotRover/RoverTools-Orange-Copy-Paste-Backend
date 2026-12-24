@@ -39,30 +39,30 @@ async def push(
     """Push local sync entries; returns accepted entries and any conflicts.
 
     Requires: Bearer token + X-Device-Id header.
-    Emits `sync:entry` to the user channel and each entry's space channels, and
-    `space:entry_removed` to any space an entry was un-shared from.
+    Emits `sync:entry` to the user channel and each entry's group channels, and
+    `group:entry_removed` to any group an entry was un-shared from.
     """
     user_id, device_id = current
     result = await service.push_entries(db, user_id, device_id, body.entries)
     started = time.perf_counter()
 
-    # Un-share carries no fan-out of its own: the push only reaches the spaces
+    # Un-share carries no fan-out of its own: the push only reaches the groups
     # the entry still lists, and pull matches the same array, so members would
     # keep a withdrawn entry forever.
     for w in result.withdrawals:
-        for space_id in w.space_ids:
-            await rt.publish_space_entry_removed(
-                redis, space_id, w.client_id, w.entry_type, user_id,
-                removed_by=user_id, origin_device=device_id, trace_id=str(w.trace_id), removal=w.removals.get(space_id),
+        for group_id in w.group_ids:
+            await rt.publish_group_entry_removed(
+                redis, group_id, w.client_id, w.entry_type, user_id,
+                removed_by=user_id, origin_device=device_id, trace_id=str(w.trace_id), removal=w.removals.get(group_id),
             )
 
     # Every channel gets the whole row; the hub trims it to what each socket may see
     # (`realtime._trim_entry_for`).
     for entry in result.saved:
         await rt.publish_sync_entry(
-            redis, user_id, device_id, entry.model_dump(mode="json"), [str(s) for s in entry.space_ids]
+            redis, user_id, device_id, entry.model_dump(mode="json"), [str(s) for s in entry.group_ids]
         )
-        log_step("published", trace_id=str(entry.trace_id), spaces=len(entry.space_ids))
+        log_step("published", trace_id=str(entry.trace_id), groups=len(entry.group_ids))
     if result.saved:
         metrics.push_ms.observe((time.perf_counter() - started) * 1000, stage="publish")
 

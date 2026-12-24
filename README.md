@@ -148,7 +148,7 @@ src/
 |- accounts/            plans and account limits
 |- keys/                each account's public identity, pins and sealed settings
 |- user_settings/       the encrypted settings blob
-|- spaces/              groups, invites, join requests, member lists, key handover
+|- groups/              groups, invites, join requests, member lists, key handover
 |- blobs/               file links and quota
 |- announcements/       messages from the server to users
 |- admin/               probes, named admins, audit log, user management

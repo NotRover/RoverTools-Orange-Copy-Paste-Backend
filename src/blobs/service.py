@@ -11,7 +11,7 @@ from src import operating_settings
 from src.accounts import service as accounts
 from src.blobs import s3
 from src.blobs.models import Blob
-from src.spaces.models import SpaceMembership
+from src.groups.models import GroupMembership
 from src.sync.models import SyncEntry
 from src.blobs.schemas_v1 import (
     ConfirmUploadBody,
@@ -199,38 +199,38 @@ async def get_download_url(db: AsyncSession, user_id: str, blob_key: str) -> Dow
     blob = await db.scalar(select(Blob).where(Blob.key == blob_key, Blob.confirmed.is_(True)))
     if not blob:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Blob not found")
-    if blob.user_id != uid and not await _shares_space_with_blob(db, uid, blob):
+    if blob.user_id != uid and not await _shares_group_with_blob(db, uid, blob):
         # 404, not 403 — don't confirm the key exists to non-members.
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Blob not found")
     return DownloadUrlResponse(presigned_get_url=s3.generate_presigned_get(blob_key), expires_in_seconds=3600)
 
 
-async def _shares_space_with_blob(db: AsyncSession, uid: uuid.UUID, blob: Blob) -> bool:
+async def _shares_group_with_blob(db: AsyncSession, uid: uuid.UUID, blob: Blob) -> bool:
     """True when a live sync entry *written by the blob's owner* carries this
-    blob into a space the caller belongs to. This is what makes shared image
+    blob into a group the caller belongs to. This is what makes shared image
     entries readable by other members — without it, download URLs are
     owner-only and every shared image silently fails to materialize on the
     receiving side.
 
     Only the owner's own rows count. Otherwise a member could push a row naming
-    another account's key into a space of their own and read the blob through
+    another account's key into a group of their own and read the blob through
     it. Push refuses such a row; this is the half that does not depend on every
     row already stored having gone through that check."""
-    space_lists = (
+    group_lists = (
         await db.scalars(
-            select(SyncEntry.space_ids).where(
+            select(SyncEntry.group_ids).where(
                 SyncEntry.blob_key == blob.key,
                 SyncEntry.user_id == blob.user_id,
                 SyncEntry.deleted_at.is_(None),
             )
         )
     ).all()
-    spaces = {sid for ids in space_lists for sid in (ids or [])}
-    if not spaces:
+    groups = {sid for ids in group_lists for sid in (ids or [])}
+    if not groups:
         return False
     membership = await db.scalar(
-        select(SpaceMembership.space_id)
-        .where(SpaceMembership.user_id == uid, SpaceMembership.space_id.in_(spaces))
+        select(GroupMembership.group_id)
+        .where(GroupMembership.user_id == uid, GroupMembership.group_id.in_(groups))
         .limit(1)
     )
     return membership is not None

@@ -21,7 +21,7 @@
     "newer_version",
     "not_a_member",
     "not_your_entry",
-    "stale_space_key",
+    "stale_group_key",
     "stale_update",
     "unsigned_removal"
   ],
@@ -62,8 +62,8 @@
     "result",
     "server_ts",
     "size_bytes",
-    "space_ids",
-    "spaces",
+    "group_ids",
+    "groups",
     "stage",
     "trace_id",
     "user_id"

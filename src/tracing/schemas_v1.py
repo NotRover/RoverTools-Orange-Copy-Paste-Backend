@@ -38,7 +38,7 @@ class ActionOut(BaseModel):
     action: str
     item_id: str
     entry_type: str
-    space_ids: list[uuid.UUID]
+    group_ids: list[uuid.UUID]
     result: str
     reason: str | None
     server_ts: int | None
@@ -58,7 +58,7 @@ class DeviceOutcome(BaseModel):
 
 
 class OthersOut(BaseModel):
-    """Devices of other people in the spaces it went to, as counts only."""
+    """Devices of other people in the groups it went to, as counts only."""
 
     reached: int = 0
     applied: int = 0

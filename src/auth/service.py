@@ -33,7 +33,7 @@ def _generate_kdf_salt() -> str:
 DISPLAY_NAME_MAX = 128
 
 # Hosts a provider avatar may be served from. The URL is handed to every member
-# of a space and rendered by their client, so an arbitrary one would be a way to
+# of a group and rendered by their client, so an arbitrary one would be a way to
 # make other people's apps fetch a URL of the uploader's choosing (a tracking
 # pixel at minimum). Google is the only provider that sets one today.
 _AVATAR_HOSTS = ("lh3.googleusercontent.com",)
@@ -361,9 +361,9 @@ async def store_public_keys(
     # The identity keypair is derived from the UMK, so every device of an account
     # derives the same one and an honest client sends the same value forever. A
     # *different* value therefore means the caller does not hold the UMK - it holds
-    # a bearer token and is trying to become the account's key. Space Keys are
+    # a bearer token and is trying to become the account's key. Group Keys are
     # wrapped to whatever sits in this column, so accepting that would hand over
-    # every space the account is in from then on. First write wins; a change is
+    # every group the account is in from then on. First write wins; a change is
     # refused rather than merged.
     if profile.identity_pubkey and profile.identity_pubkey != identity_pubkey:
         logger.warning("Refused identity pubkey change for profile %s", profile.id)

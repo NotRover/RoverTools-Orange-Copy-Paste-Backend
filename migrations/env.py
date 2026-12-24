@@ -13,7 +13,7 @@ from src.admin.models import AdminAudit, AdminUser  # noqa: F401
 from src.announcements.models import Announcement  # noqa: F401
 from src.auth.models import Device, Profile  # noqa: F401
 from src.blobs.models import Blob  # noqa: F401
-from src.spaces.models import Space, SpaceInvite, SpaceMemberList, SpaceMembership  # noqa: F401
+from src.groups.models import Group, GroupInvite, GroupMemberList, GroupMembership  # noqa: F401
 from src.user_settings.models import UserSettings  # noqa: F401
 from src.sync.models import SyncClock, SyncCursor, SyncEntry  # noqa: F401
 from src.tracing.models import SyncAction, SyncDelivery  # noqa: F401

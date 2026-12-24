@@ -25,7 +25,7 @@ _INT64_MAX = 2**63 - 1
 # exists.
 _MAX_FUTURE_SKEW_MS = 5 * 60 * 1000
 _MAX_WRAPPED_KEYS_BYTES = 8192
-_MAX_SPACES_PER_ENTRY = 32
+_MAX_GROUPS_PER_ENTRY = 32
 
 
 # ── Push ──────────────────────────────────────────────────────────────────────
@@ -43,8 +43,8 @@ class PushEntry(BaseModel):
     deleted_at: int | None = Field(default=None, ge=0, le=_INT64_MAX)
     blob_key: str | None = Field(default=None, max_length=128, pattern=BLOB_KEY_PATTERN)
     blob_size: int | None = Field(default=None, ge=0, le=_INT64_MAX)
-    space_ids: list[uuid.UUID] = Field(default_factory=list, max_length=_MAX_SPACES_PER_ENTRY)
-    # CEK envelope map: {"personal": wrapped, "<space_id>": wrapped, ...}. Opaque.
+    group_ids: list[uuid.UUID] = Field(default_factory=list, max_length=_MAX_GROUPS_PER_ENTRY)
+    # CEK envelope map: {"personal": wrapped, "<group_id>": wrapped, ...}. Opaque.
     wrapped_keys: str = Field(default="{}", max_length=_MAX_WRAPPED_KEYS_BYTES)
     # Follows this action to every device it reaches. The app makes one per action;
     # without one (an older app) the server does.
@@ -55,13 +55,13 @@ class PushEntry(BaseModel):
     base_ts: int | None = Field(default=None, ge=0, le=_INT64_MAX)
     # Capture to send, as the sending app timed it.
     ms: int | None = Field(default=None, ge=0, le=2**31 - 1)
-    # A v3 item: the author's signed record, a signed share for each space, and a signed
-    # removal for each space the item leaves. The record names the version it follows, so
+    # A v3 item: the author's signed record, a signed share for each group, and a signed
+    # removal for each group the item leaves. The record names the version it follows, so
     # `base_ts` only counts over a stored format 2 row, which has no version.
     format: Literal[2, 3] = 2
     record: str | None = Field(default=None, max_length=400)
-    shares: dict[str, str] = Field(default_factory=dict, max_length=_MAX_SPACES_PER_ENTRY)
-    removals: dict[str, str] = Field(default_factory=dict, max_length=_MAX_SPACES_PER_ENTRY)
+    shares: dict[str, str] = Field(default_factory=dict, max_length=_MAX_GROUPS_PER_ENTRY)
+    removals: dict[str, str] = Field(default_factory=dict, max_length=_MAX_GROUPS_PER_ENTRY)
 
     @field_validator("created_at", "updated_at", "deleted_at")
     @classmethod
@@ -105,7 +105,7 @@ class SyncEntryOut(BaseModel):
     server_ts: int
     deleted_at: int | None
     pinned: bool
-    space_ids: list[uuid.UUID]
+    group_ids: list[uuid.UUID]
     wrapped_keys: str
     blob_key: str | None
     blob_size: int | None
@@ -115,7 +115,7 @@ class SyncEntryOut(BaseModel):
     format: int = 2
     version: int = 0
     record: str | None = None
-    # Only the shares for spaces the reader is in.
+    # Only the shares for groups the reader is in.
     shares: dict[str, str] = Field(default_factory=dict)
 
     model_config = {"from_attributes": True}
@@ -134,16 +134,16 @@ class PushResponse(BaseModel):
 
 
 class RemovalOut(BaseModel):
-    """One entry that left one space, for a device catching up.
+    """One entry that left one group, for a device catching up.
 
-    Carries the same fields as the `space:entry_removed` event, so a client
+    Carries the same fields as the `group:entry_removed` event, so a client
     applies both through one code path. `author_id` and `removed_by` are what
-    separate an author withdrawing their own post from a space owner moderating
+    separate an author withdrawing their own post from a group owner moderating
     it - without the pair, a client can only guess, and guessing told everyone
     that the author had been moderated.
     """
 
-    space_id: uuid.UUID
+    group_id: uuid.UUID
     client_id: str
     entry_type: str
     author_id: uuid.UUID
@@ -164,7 +164,7 @@ class PullResponse(BaseModel):
     removals: list[RemovalOut] = Field(default_factory=list)
     next_cursor: int | None
     # True when the caller's cursor is older than the oldest removal kept. Items may
-    # have left its spaces, or been deleted, without a record. So the app must pull
+    # have left its groups, or been deleted, without a record. So the app must pull
     # from zero and drop any item it had synced that does not come back.
     removals_incomplete: bool = False
 

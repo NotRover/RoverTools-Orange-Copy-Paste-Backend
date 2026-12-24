@@ -6,12 +6,12 @@ from pydantic import BaseModel, EmailStr, Field, model_validator
 from src.sync.schemas_v1 import ClientId
 
 # A keyring is a JSON array of wrapped 32-byte keys; each wrap is well under
-# 100 bytes, so this is room for a ring far longer than any space will rotate
+# 100 bytes, so this is room for a ring far longer than any group will rotate
 # through, and a ceiling on what one member can make the server store.
 MAX_WRAPPED_KEYRING_BYTES = 16384
 
 
-# ── Space ─────────────────────────────────────────────────────────────────────
+# ── Group ─────────────────────────────────────────────────────────────────────
 
 
 # A key from a client's icon or colour set: lowercase, digits and underscores,
@@ -19,13 +19,13 @@ MAX_WRAPPED_KEYRING_BYTES = 16384
 APPEARANCE_KEY = r"^[a-z0-9_]{0,32}$"
 
 
-class CreateSpaceRequest(BaseModel):
+class CreateGroupRequest(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     # May members who join later read entries pushed before they joined?
     share_history: bool = True
 
 
-class UpdateSpaceRequest(BaseModel):
+class UpdateGroupRequest(BaseModel):
     # Owner-only. Turning this ON also drops the floor for members who already
     # joined, so "share the history" means what it says rather than applying to
     # future joiners only. Turning it OFF never takes history away from someone
@@ -36,7 +36,7 @@ class UpdateSpaceRequest(BaseModel):
     share_history: bool | None = None
     # Owner-only. May any member approve a join request, or only the owner?
     members_can_approve: bool | None = None
-    # Owner-only. The space's tile: a key from the client's icon or colour set.
+    # Owner-only. The group's tile: a key from the client's icon or colour set.
     # Omitted leaves it alone; "" goes back to the client's automatic pick. The
     # server checks the shape only, so a client can add icons without a deploy,
     # and a client that does not know a key shows its automatic pick instead.
@@ -44,8 +44,8 @@ class UpdateSpaceRequest(BaseModel):
     color: str | None = Field(default=None, pattern=APPEARANCE_KEY)
 
 
-class CreateSpaceResponse(BaseModel):
-    space_id: uuid.UUID
+class CreateGroupResponse(BaseModel):
+    group_id: uuid.UUID
     invite_code: str
 
 
@@ -57,16 +57,16 @@ class MemberOut(BaseModel):
     role: str
     joined_at: int
     # The member's X25519 identity public key, needed by the owner to wrap the
-    # Space Key for them. None until that member registers their keys — such a
+    # Group Key for them. None until that member registers their keys — such a
     # member cannot be wrapped for yet and is retried on the next distribution.
     identity_pubkey: str | None = None
     # Whether this member already holds a wrapped keyring. Lets the owner wrap
     # only for members who need one, instead of re-distributing to everybody on
-    # every reconcile — which the server echoes back as `space:rekey` and would
+    # every reconcile — which the server echoes back as `group:rekey` and would
     # otherwise drive an endless distribute/reconcile cycle. The keyring itself
     # is never exposed, only its presence.
-    has_space_key: bool = False
-    # The newest v3 Space Key this member's wrap reaches. Below the space's
+    has_group_key: bool = False
+    # The newest v3 Group Key this member's wrap reaches. Below the group's
     # `key_number` means they are waiting for it.
     ring_key_number: int = 0
     # Presence snapshot resolved from Redis at request time: true when any of
@@ -74,7 +74,7 @@ class MemberOut(BaseModel):
     online: bool = False
 
 
-class SpaceOut(BaseModel):
+class GroupOut(BaseModel):
     id: uuid.UUID
     owner_id: uuid.UUID
     name: str
@@ -87,19 +87,19 @@ class SpaceOut(BaseModel):
     created_at: int
     members: list[MemberOut] = Field(default_factory=list)
     # The *requesting* member's own wrapped keyring, so a client can recover it
-    # after a restart. Space Keys live in memory only on the client, and the
-    # `space:rekey` WebSocket event is fire-and-forget — without this, a member
-    # who restarted could never decrypt the space again. Never exposes another
+    # after a restart. Group Keys live in memory only on the client, and the
+    # `group:rekey` WebSocket event is fire-and-forget — without this, a member
+    # who restarted could never decrypt the group again. Never exposes another
     # member's keyring.
-    my_wrapped_space_keys: str | None = None
+    my_wrapped_group_keys: str | None = None
     # Whose identity key wrapped the keyring above. None means the owner - the
     # only possible writer before members could hand keys over.
     my_wrapped_by: uuid.UUID | None = None
-    # Truncated hash of the newest Space Key. A client checks a keyring it just
+    # Truncated hash of the newest Group Key. A client checks a keyring it just
     # unwrapped against this before adopting it, so a member handing out a key
-    # that is not this space's is caught rather than silently breaking decryption.
+    # that is not this group's is caught rather than silently breaking decryption.
     key_fingerprint: str | None = None
-    # v3: the current Space Key and signed member list. 0 before the space has moved.
+    # v3: the current Group Key and signed member list. 0 before the group has moved.
     key_number: int = 0
     list_revision: int = 0
     # Set while a departure's rekey is still owed. Only the owner acts on it: it
@@ -110,7 +110,7 @@ class SpaceOut(BaseModel):
     # can disagree with the server about it.
     members_can_approve: bool = False
     i_can_approve: bool = False
-    # Pending join requests on this space, for a caller who may approve them.
+    # Pending join requests on this group, for a caller who may approve them.
     # Zero for everybody else, so the count is safe to render unconditionally.
     pending_join_requests: int = 0
 
@@ -127,7 +127,7 @@ class JoinRequest(BaseModel):
 class JoinResponse(BaseModel):
     """The result of redeeming an invite code.
 
-    A code no longer grants membership, so there is no space to return - only
+    A code no longer grants membership, so there is no group to return - only
     the name of the one asked for, which the requester needs to recognise what
     they are waiting on. `status` is "pending" for a fresh or still-undecided
     request and "declined" when a previous knock was turned down, which is the
@@ -135,7 +135,7 @@ class JoinResponse(BaseModel):
     """
 
     status: Literal["pending", "declined"]
-    space_name: str
+    group_name: str
 
 
 # ── Key distribution ──────────────────────────────────────────────────────────
@@ -143,8 +143,8 @@ class JoinResponse(BaseModel):
 
 class WrappedKeyringEntry(BaseModel):
     user_id: uuid.UUID
-    # JSON array of X25519-wrapped Space Keys, newest first — opaque to the server.
-    wrapped_space_keys: str = Field(min_length=1, max_length=MAX_WRAPPED_KEYRING_BYTES)
+    # JSON array of X25519-wrapped Group Keys, newest first — opaque to the server.
+    wrapped_group_keys: str = Field(min_length=1, max_length=MAX_WRAPPED_KEYRING_BYTES)
 
 
 class DistributeKeysRequest(BaseModel):
@@ -160,14 +160,14 @@ class DistributeKeysRequest(BaseModel):
 
 
 class CreateCommentRequest(BaseModel):
-    # The entry being commented on, addressed the way every space route
+    # The entry being commented on, addressed the way every group route
     # addresses one.
     client_id: ClientId
     entry_type: Literal["clipboard", "note"] = "clipboard"
     # Sealed under a random per-comment key; the server never sees the text or
     # who was mentioned in it.
     encrypted_body: str = Field(min_length=1, max_length=16384)
-    # That key, X25519-wrapped under the Space Key. Opaque to the server. Empty for v3.
+    # That key, X25519-wrapped under the Group Key. Opaque to the server. Empty for v3.
     wrapped_key: str = Field(default="", max_length=1024)
     # With format 3, `encrypted_body` is a whole signed v3 comment and `id` its id.
     format: Literal[2, 3] = 2
@@ -184,7 +184,7 @@ class CreateCommentRequest(BaseModel):
 
 class CommentOut(BaseModel):
     id: uuid.UUID
-    space_id: uuid.UUID
+    group_id: uuid.UUID
     client_id: str
     entry_type: str
     author_id: uuid.UUID
@@ -238,7 +238,7 @@ class ApprovalOut(BaseModel):
 
 
 class ChainOut(BaseModel):
-    """What a member needs to check a space for itself, oldest list first."""
+    """What a member needs to check a group for itself, oldest list first."""
 
     lists: list[str]
     # Null when these reach the current revision.
@@ -266,43 +266,43 @@ class AdmitIn(BaseModel):
 
 class JoinRequestOut(BaseModel):
     id: uuid.UUID
-    space_id: uuid.UUID
-    space_name: str
+    group_id: uuid.UUID
+    group_name: str
     user_id: uuid.UUID
     display_name: str = ""
     avatar_url: str | None = None
     status: str
     created_at: int
     # The requester's X25519 identity public key, so the approver's client can
-    # wrap the Space Key for them in the same action as the approval. None means
+    # wrap the Group Key for them in the same action as the approval. None means
     # they have not registered keys yet - approving is still allowed, and they
     # pick a key up on the next distribution like any other keyless member.
     identity_pubkey: str | None = None
 
 
 class ApproveJoinRequest(BaseModel):
-    # JSON array of X25519-wrapped Space Keys, newest first, wrapped for the
+    # JSON array of X25519-wrapped Group Keys, newest first, wrapped for the
     # requester's identity key. Opaque to the server. Optional because an
     # approver whose own ring has not arrived yet should still be able to let
     # somebody in - the requester then waits for a key the way any member does.
-    wrapped_space_keys: str | None = Field(default=None, max_length=8192)
+    wrapped_group_keys: str | None = Field(default=None, max_length=8192)
     # The v3 form: a signed approval and the key wrap. 409 `list_changed` when the
-    # space moved on while the approver was deciding.
+    # group moved on while the approver was deciding.
     admission: AdmitIn | None = None
 
 
 class MyJoinRequestOut(BaseModel):
     """One of the caller's own outstanding knocks.
 
-    A pending request is not a membership, so the space is absent from
-    `GET /spaces` entirely - without this the requester would have nothing on
+    A pending request is not a membership, so the group is absent from
+    `GET /groups` entirely - without this the requester would have nothing on
     screen at all, which is the state the old instant-join left them in. Carries
-    the name and nothing else: they are not in the space, so there is nothing
+    the name and nothing else: they are not in the group, so there is nothing
     else of it they are entitled to.
     """
 
-    space_id: uuid.UUID
-    space_name: str
+    group_id: uuid.UUID
+    group_name: str
     created_at: int
 
 
@@ -315,8 +315,8 @@ class CreateInviteRequest(BaseModel):
 
 class InviteOut(BaseModel):
     id: uuid.UUID
-    space_id: uuid.UUID
-    space_name: str
+    group_id: uuid.UUID
+    group_name: str
     inviter_id: uuid.UUID
     inviter_name: str
     invitee_email: str
@@ -324,22 +324,22 @@ class InviteOut(BaseModel):
     created_at: int
     expires_at: int
     # The invitee's X25519 identity public key, so the inviter's client can wrap
-    # the Space Key for them before they are a member. Sent only to the inviter
+    # the Group Key for them before they are a member. Sent only to the inviter
     # (see `list_invites`) - it is public key material either way, but there is no
     # reason for it to travel further than the one caller that uses it.
     invitee_identity_pubkey: str | None = None
     # The same for v3: whose bundle to look up and approve. Inviter only as well.
     invitee_user_id: uuid.UUID | None = None
     # Whether a wrapped keyring is already attached, waiting for the accept.
-    has_space_key: bool = False
+    has_group_key: bool = False
 
     model_config = {"from_attributes": True}
 
 
 class AttachKeyRequest(BaseModel):
-    # JSON array of X25519-wrapped Space Keys, newest first, wrapped for the
+    # JSON array of X25519-wrapped Group Keys, newest first, wrapped for the
     # invitee's identity key. Opaque to the server.
-    wrapped_space_keys: str = Field(min_length=1, max_length=MAX_WRAPPED_KEYRING_BYTES)
+    wrapped_group_keys: str = Field(min_length=1, max_length=MAX_WRAPPED_KEYRING_BYTES)
 
 
 class InviteListResponse(BaseModel):
@@ -348,5 +348,5 @@ class InviteListResponse(BaseModel):
 
 
 class AcceptResponse(BaseModel):
-    space_id: uuid.UUID
+    group_id: uuid.UUID
     name: str

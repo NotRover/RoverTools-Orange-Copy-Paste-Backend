@@ -60,7 +60,7 @@ export async function trace(_, traceId) {
         ["Sent by device", a.device_id ? h("code", {}, a.device_id) : "unknown"],
         ["Size", bytes(a.size_bytes)],
         ["Time to reach the server", a.ms == null ? "not reported" : `${number(a.ms)} ms`],
-        ["Groups", a.space_ids.length ? a.space_ids.map((s) => h("div", {}, h("code", {}, s))) : "none"],
+        ["Groups", a.group_ids.length ? a.group_ids.map((s) => h("div", {}, h("code", {}, s))) : "none"],
       ]),
       h("h2", {}, "Where it went"),
       table(["Device", "State", "Reason", ["Time", "num"]], devices.map((d) => [

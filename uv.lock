@@ -504,7 +504,7 @@ wheels = [
 
 [[package]]
 name = "orange-clipboard-backend"
-version = "2.3.3"
+version = "3.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },

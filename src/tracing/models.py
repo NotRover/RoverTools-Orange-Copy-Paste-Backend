@@ -27,7 +27,7 @@ class SyncAction(Base):
     action: Mapped[str] = mapped_column(String(16), nullable=False)
     item_id: Mapped[str] = mapped_column(String(36), nullable=False)
     entry_type: Mapped[str] = mapped_column(String(16), nullable=False)
-    space_ids: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(PGUUID(as_uuid=True)), nullable=False, server_default="{}")
+    group_ids: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(PGUUID(as_uuid=True)), nullable=False, server_default="{}")
     result: Mapped[str] = mapped_column(String(16), nullable=False)  # 'accepted' | 'refused'
     reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     server_ts: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

@@ -13,7 +13,7 @@ Seven jobs:
     no live entry references, so the orphan cleanup collects them.
   • orphan blob cleanup (hourly) — delete unconfirmed blobs older than 1h from
     R2 + DB.
-  • removal-record pruning (hourly) — drop `space_entry_removals` rows older
+  • removal-record pruning (hourly) — drop `group_entry_removals` rows older
     than 90 days.
   • tombstone pruning (hourly) — drop deleted items once every device that could
     hold them has seen the deletion.
@@ -42,7 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from src.database import AsyncSessionLocal, engine
-from src.spaces.models import SpaceEntryRemoval, SpaceMembership
+from src.groups.models import GroupEntryRemoval, GroupMembership
 from src.sync.models import SyncCursor, SyncEntry
 from src.sync.service import REMOVAL_RETENTION_MS
 from src.redis_client import get_redis_pool
@@ -107,9 +107,9 @@ async def _leader_loop(stop: asyncio.Event) -> None:
                 logger.exception("orphan blob cleanup failed")
             try:
                 async with AsyncSessionLocal() as db:
-                    await _prune_space_entry_removals(db)
+                    await _prune_group_entry_removals(db)
             except Exception:
-                logger.exception("space removal pruning failed")
+                logger.exception("group removal pruning failed")
             try:
                 async with AsyncSessionLocal() as db:
                     await prune_tombstones(db)
@@ -171,17 +171,17 @@ async def _sweep_presence() -> None:
 
 
 async def _announce_user_offline(redis: Redis, user_id: str) -> None:
-    """Tell every space this user belongs to that they are gone."""
+    """Tell every group this user belongs to that they are gone."""
     try:
         async with AsyncSessionLocal() as db:
-            space_ids = (
+            group_ids = (
                 await db.scalars(
-                    select(SpaceMembership.space_id).where(SpaceMembership.user_id == uuid.UUID(user_id))
+                    select(GroupMembership.group_id).where(GroupMembership.user_id == uuid.UUID(user_id))
                 )
             ).all()
     except ValueError:
         return  # key held something that is not a user id
-    await rt.publish_user_presence(redis, [f"space:{sid}" for sid in space_ids], user_id, False)
+    await rt.publish_user_presence(redis, [f"group:{sid}" for sid in group_ids], user_id, False)
 
 
 async def _release_unreferenced_blobs(db: AsyncSession) -> None:
@@ -231,7 +231,7 @@ async def _cleanup_orphan_blobs() -> None:
         logger.info("orphan blob cleanup: deleted %d blob(s)", deleted)
 
 
-async def _prune_space_entry_removals(db: AsyncSession) -> None:
+async def _prune_group_entry_removals(db: AsyncSession) -> None:
     """Drop removal records old enough that nobody can still need them.
 
     These exist so a device that was offline during a withdrawal learns about it
@@ -243,21 +243,21 @@ async def _prune_space_entry_removals(db: AsyncSession) -> None:
     # expose on the generic `Result`. One statement either way.
     dropped = (
         await db.scalars(
-            delete(SpaceEntryRemoval)
-            .where(SpaceEntryRemoval.server_ts < cutoff)
-            .returning(SpaceEntryRemoval.id)
+            delete(GroupEntryRemoval)
+            .where(GroupEntryRemoval.server_ts < cutoff)
+            .returning(GroupEntryRemoval.id)
         )
     ).all()
     await db.commit()
     if dropped:
-        logger.info("space removal pruning: dropped %d record(s)", len(dropped))
+        logger.info("group removal pruning: dropped %d record(s)", len(dropped))
 
 
 async def prune_tombstones(db: AsyncSession) -> None:
     """Drop deleted items that no device has to be told about any more.
 
     A device has seen a deletion when its cursor is past it. The devices that count
-    are the author's and those of everyone in the item's spaces. One that has shown no
+    are the author's and those of everyone in the item's groups. One that has shown no
     sign of life for `DEVICE_GONE_MS` is not waited for. If it does come back, its pull
     says `removals_incomplete`, and the app compares what it has with the account.
 
@@ -273,15 +273,15 @@ async def prune_tombstones(db: AsyncSession) -> None:
         theirs.deleted_at.is_(None),
     )
     seen = func.coalesce(SyncCursor.last_server_ts, 0)
-    in_its_spaces = exists().where(
-        SpaceMembership.user_id == Device.user_id,
-        SpaceMembership.space_id == any_(SyncEntry.space_ids),
+    in_its_groups = exists().where(
+        GroupMembership.user_id == Device.user_id,
+        GroupMembership.group_id == any_(SyncEntry.group_ids),
     )
     unaware = (
         select(Device.id)
         .outerjoin(SyncCursor, SyncCursor.device_id == Device.id)
         .where(
-            or_(Device.user_id == SyncEntry.user_id, in_its_spaces),
+            or_(Device.user_id == SyncEntry.user_id, in_its_groups),
             func.greatest(Device.last_seen_at, seen) >= cutoff,
             seen < SyncEntry.server_ts,
         )

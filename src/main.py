@@ -33,7 +33,7 @@ OPENAPI_TAGS = [
      "per-device cursor. Deletes are tombstones (push with `deleted_at`)."},
     {"name": "settings", "description": "Encrypted per-user settings blob with last-write-wins."},
     {"name": "blobs", "description": "Presigned S3/R2 upload & download URLs for large attachments, with quota."},
-    {"name": "spaces", "description": "Shared groups (called spaces in every route and field): realtime encrypted clipboard/note sharing between users, "
+    {"name": "groups", "description": "Shared groups (called groups in every route and field): realtime encrypted clipboard/note sharing between users, "
      "with invite codes and per-member Group Key distribution."},
     {"name": "invites", "description": "Addressed group invites: persistent, per-email invitations with accept/decline/"
      "revoke and live `invite:*` notifications — the in-app counterpart to bearer invite codes."},

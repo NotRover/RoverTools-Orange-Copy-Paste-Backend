@@ -59,7 +59,7 @@ that crosses the wire, and update it in the same commit. A wire change is a two-
 - `changelog/` - one file per server release. A change to the wire adds a line to the file
   of the current `SERVICE_VERSION`, in the same commit.
 - One package per domain, named for what it does and never for a version: `auth/`, `keys/`,
-  `accounts/`, `sync/`, `tracing/`, `user_settings/`, `spaces/`, `blobs/`, `admin/`,
+  `accounts/`, `sync/`, `tracing/`, `user_settings/`, `groups/`, `blobs/`, `admin/`,
   `announcements/`, `web/`. Each has `router_v1.py`, `schemas_v1.py`, `service.py` and
   `models.py` as needed. A new domain follows the same layout. Code several packages share sits at
   the top of `src/`. Routers stay thin, with HTTP concerns in the route and logic in the

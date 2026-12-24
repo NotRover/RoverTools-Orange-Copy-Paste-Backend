@@ -13,7 +13,7 @@ class SyncEntry(Base):
     __table_args__ = (UniqueConstraint("user_id", "client_id", "entry_type", name="uniq_client_entry"),)
 
     # Indexed with entry_type (see migration 0013): push checks whether another
-    # account already holds this client_id in a space it is writing into.
+    # account already holds this client_id in a group it is writing into.
     id: Mapped[uuid.UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     client_id: Mapped[str] = mapped_column(Text, nullable=False, index=True)
     user_id: Mapped[uuid.UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False, index=True)
@@ -32,13 +32,13 @@ class SyncEntry(Base):
     deleted_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
-    # Space membership — server-visible for routing; names are inside encrypted_metadata
-    space_ids: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(PGUUID(as_uuid=True)), nullable=False, server_default="{}")
+    # Group membership — server-visible for routing; names are inside encrypted_metadata
+    group_ids: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(PGUUID(as_uuid=True)), nullable=False, server_default="{}")
 
     # Per-entry content-key envelope: JSON map of wrapped copies of the CEK —
-    # `"personal"` (wrapped under the owner's UMK) plus one per space id. Content
+    # `"personal"` (wrapped under the owner's UMK) plus one per group id. Content
     # is encrypted once under the CEK; this map is what lets a single ciphertext
-    # fan out to several spaces. Opaque to the server.
+    # fan out to several groups. Opaque to the server.
     wrapped_keys: Mapped[str] = mapped_column(Text, nullable=False, server_default="{}")
 
     # Blob-backed content (images / files)
@@ -50,7 +50,7 @@ class SyncEntry(Base):
     trace_id: Mapped[uuid.UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
 
     # 3 when the row is a signed v3 item. `record` is then the author's signed record or
-    # tombstone, `version` the number inside it, and `shares` one signed share a space.
+    # tombstone, `version` the number inside it, and `shares` one signed share a group.
     format: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=2, server_default="2")
     version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
     record: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -1,7 +1,7 @@
 """Transactional email — sharing invites only.
 
 Account emails (verification, password reset) are sent by Supabase Auth. The one
-message the app sends itself is the space invite. Provider is chosen by the
+message the app sends itself is the group invite. Provider is chosen by the
 `EMAIL_PROVIDER` setting; both send paths are synchronous and are meant to run
 via FastAPI `BackgroundTasks` (which executes them in a threadpool).
 """
@@ -197,8 +197,8 @@ def send_sharing_invite(
     """Best-effort delivery - logs and swallows failures so a background send
     never surfaces as a request error to the inviter.
 
-    The mail carries no code or join link. The space's own code expires 72 hours
-    after the space is created and redeeming it only raises a join request, while
+    The mail carries no code or join link. The group's own code expires 72 hours
+    after the group is created and redeeming it only raises a join request, while
     the addressed invite is already waiting in the recipient's app and lets them
     straight in. Only people with an account are mailed, so pointing them at the
     app always works.
@@ -224,4 +224,4 @@ def send_sharing_invite(
     try:
         _send(invitee_email, subject, html, text)
     except Exception:
-        logger.exception("failed to send a space invite email")
+        logger.exception("failed to send a group invite email")
