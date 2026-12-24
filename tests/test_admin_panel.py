@@ -32,12 +32,11 @@ def _clean(monkeypatch):
     accounts.forget()
 
 
-def _amr(first: str = "oauth", code_age: float = 0) -> list[dict]:
-    now = int(time.time())
-    return [{"method": "totp", "timestamp": int(now - code_age)}, {"method": first, "timestamp": now}]
+def _amr(method: str = "oauth", age: int = 0) -> list[dict]:
+    return [{"method": method, "timestamp": int(time.time()) - age}]
 
 
-GOOGLE = {"email": "admin@example.com", "amr": _amr(), "aal": "aal2"}
+GOOGLE = {"email": "admin@example.com", "amr": _amr()}
 
 
 async def _admin(db, role: str, **claims) -> dict:
@@ -59,22 +58,16 @@ async def _audit(db) -> list[tuple[str, str, str | None]]:
 # ── Who gets in ───────────────────────────────────────────────────────────────
 
 
-async def test_an_admin_needs_a_second_factor(client, db):
-    weak = await _admin(db, "operate", aal="aal1")
-    r = await client.get(f"{A}/users", headers=weak)
-    assert (r.status_code, r.json()["detail"]) == (403, "second_factor_required")
-    assert (await client.get(f"{A}/users", headers=await _admin(db, "view"))).status_code == 200
-
-
 @pytest.mark.parametrize("claims,detail", [
     ({"amr": _amr("password")}, "google_required"),
     ({"amr": None}, "google_required"),
     ({"email": "stranger@example.com"}, "email_not_allowed"),
     ({"email": None}, "email_not_allowed"),
-    ({"amr": _amr(code_age=12 * 3600 + 60)}, "second_factor_required"),
-    ({"amr": [{"method": "oauth"}]}, "second_factor_required"),
+    ({"amr": _amr(age=12 * 3600 + 60)}, "sign_in_expired"),
+    ({"amr": [{"method": "oauth"}]}, "sign_in_expired"),
 ])
 async def test_an_admin_signs_in_with_google_and_an_allowed_email(client, db, claims, detail):
+    assert (await client.get(f"{A}/users", headers=await _admin(db, "view"))).status_code == 200
     r = await client.get(f"{A}/users", headers=await _admin(db, "operate", **claims))
     assert (r.status_code, r.json()["detail"]) == (403, detail)
 

@@ -19,7 +19,7 @@ const SENTENCES = {
   google_required: "Sign in with Google.",
   email_not_allowed: "This email is not allowed here. The person who runs the server can add it to ADMIN_EMAILS.",
   not_an_admin: "This account is not an admin.",
-  second_factor_required: "Sign in again. A sign-in lasts 12 hours.",
+  sign_in_expired: "Sign in again. A sign-in lasts 12 hours.",
   role_too_low: "Your role does not allow this.",
   docker_not_set_up: "Container details are off on this server. Set DOCKER_API_URL to turn them on.",
   docker_unreachable: "Docker did not answer. Check that the dockerproxy container is running.",
@@ -65,7 +65,7 @@ async function supabase() {
 }
 
 /** Supabase's own API, at `/auth/v1`. */
-export async function auth(method, path, { body, token } = {}) {
+async function auth(method, path, { body, token } = {}) {
   const base = await supabase();
   const headers = { apikey: config.supabase_anon_key, "Content-Type": "application/json" };
   if (token) headers.Authorization = `Bearer ${token}`;

@@ -25,8 +25,8 @@ const SCREENS = {
 const DETAIL = { users: user, notices: writeNotice, log: trace };
 
 const RANK = { view: 1, support: 2, operate: 3 };
-// Refusals that only a new sign-in can clear. The code is good for 12 hours.
-const AGAIN = ["email_not_allowed", "google_required", "second_factor_required"];
+// Refusals that only a new sign-in can clear. One lasts 12 hours.
+const AGAIN = ["email_not_allowed", "google_required", "sign_in_expired"];
 let me = null;
 let timer = null;
 let turn = 0;

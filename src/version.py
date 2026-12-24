@@ -22,7 +22,7 @@ hardcode their paths and must not have to track a version on every bump:
 """
 
 API_VERSION = "v1"
-SERVICE_VERSION = "2.3.0"
+SERVICE_VERSION = "2.3.1"
 
 API_PREFIX = f"/api/{API_VERSION}"
 INTERNAL_VERSIONED_PREFIX = f"/internal/{API_VERSION}"

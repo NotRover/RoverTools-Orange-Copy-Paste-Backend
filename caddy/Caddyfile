@@ -46,19 +46,26 @@ orangecp-api.notrover.dev, api.orangecp.rovertools.ctx.cl {
 # The admin dashboard, for the Cloudflare tunnel only. This port is not published, so the
 # one way in from the internet is Cloudflare Access, which asks who you are before a
 # request gets here (docs/DEPLOY.md section 12). The API then checks for itself: a Google
-# sign-in for an allowed email and an authenticator code (src/admin/access.py).
+# sign-in for an allowed email (src/admin/access.py).
 #
 # The hostname is set in Cloudflare and not here. Cloudflare does the TLS.
 http://:8081 {
 	encode zstd gzip
 
-	# `route` keeps this order. Without it Caddy sorts the directives itself, and the
-	# last line would answer before the proxy.
+	# `route` keeps this order. Without it Caddy sorts the directives itself, and would
+	# rewrite the address before deciding what is closed.
 	route {
-		redir / /internal/dashboard/
+		@closed {
+			path /internal/* /.well-known/*
+			not path /internal/v1/* /internal/healthz /.well-known/orange-copy-paste.json
+		}
+		respond @closed 404
 
-		@dashboard path /internal/dashboard/* /internal/v1/* /internal/healthz /.well-known/orange-copy-paste.json
-		reverse_proxy @dashboard {
+		# Everything else is the dashboard's own files, so its address is just the hostname.
+		@page not path /internal/* /.well-known/*
+		rewrite @page /internal/dashboard{uri}
+
+		reverse_proxy {
 			# The shared admin key only works on the box, so it cannot be guessed from outside.
 			header_up -X-Admin-Key
 			# The visitor and not the tunnel, or one person's failed tries lock everyone out.
@@ -70,7 +77,5 @@ http://:8081 {
 				resolvers 127.0.0.11
 			}
 		}
-
-		respond 404
 	}
 }

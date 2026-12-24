@@ -127,7 +127,6 @@ form.stack h1, form.stack h2 { margin: 0; }
 form.stack .actions { justify-content: flex-end; }
 .signin { width: min(400px, 100%); margin: 0 auto; padding: 12vh 20px 40px; }
 .signin form.stack .actions { justify-content: flex-start; }
-.qr { width: 190px; height: 190px; padding: 8px; border-radius: 8px; background: #fff; }
 
 /* Writing a notice */
 .compose { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 28px; align-items: start; }
