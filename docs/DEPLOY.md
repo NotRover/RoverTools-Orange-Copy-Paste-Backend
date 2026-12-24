@@ -1128,12 +1128,13 @@ The box does not publish it. A Cloudflare tunnel is the only way in, and Cloudfl
 asks for a login before any request reaches the box. The API then checks all of this on every
 request, so a mistake in Cloudflare does not open the dashboard:
 
-1. The sign-in came from Google, for an email in `ADMIN_EMAILS`. No password is accepted.
-2. A code from an authenticator app was entered in the last 12 hours.
-3. The account has a role, which says what it may do.
+1. The sign-in came from Google in the last 12 hours, for an email in `ADMIN_EMAILS`. No
+   password is accepted.
+2. The account has a role, which says what it may do.
 
 Ten refused tries lock an address out for 15 minutes. Caddy removes the shared admin key, so
-that key only works on the box. Turn on two-step verification for that Google account too.
+that key only works on the box. The Google account is the lock here, so turn on two-step
+verification for it.
 
 **Put the dashboard behind Cloudflare.** Any domain on your Cloudflare account works. The API
 keeps its own address and does not go through Cloudflare. Do this in order: a route made
@@ -1162,9 +1163,8 @@ before its Access application is open to everyone until you add one.
 
 **Make yourself an admin.**
 
-1. In Supabase, under **Authentication**, check that Google sign-in and authenticator app
-   (TOTP) sign-in are on.
-2. In the redirect URLs there, add `https://admin.example.com/internal/dashboard/`. Without
+1. In Supabase, under **Authentication**, check that Google sign-in is on.
+2. In the redirect URLs there, add `https://admin.example.com/`. Without
    it, Google sends you to the wrong page after you sign in.
 3. On the box, add your email and Supabase's publishable key (section 7a). Without the key
    the dashboard cannot start a sign-in:
@@ -1176,7 +1176,7 @@ before its Access application is open to everyone until you add one.
    ./deploy/deploy.sh --force
    ```
 
-4. Open the dashboard, sign in with Google and scan the code with your authenticator app.
+4. Open the dashboard, and sign in with Google.
 5. The page says the account is not an admin yet and shows a command with your account id.
    Run it on the box, then press **Check again**:
 
@@ -1483,7 +1483,8 @@ nearly every case:
 - **Dashboard address** - a Cloudflare tunnel with Access in front, for the dashboard only.
   The API stays on Caddy, for the reasons under Ingress below. An IP list was rejected
   because home addresses change.
-- **Dashboard sign-in** - Google with a list of allowed emails, plus an authenticator code.
+- **Dashboard sign-in** - Google with a list of allowed emails. An authenticator code on top was
+  dropped in `2.3.1`: Cloudflare Access already asks for an emailed code first.
   There is no password form, so there is no password to guess.
 
 **Settled 2026-08-24:**

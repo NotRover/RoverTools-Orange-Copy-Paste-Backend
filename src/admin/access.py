@@ -2,11 +2,11 @@
 
 Two ways in:
 
-- **A named admin**: a Google sign-in through Supabase, with an email in `ADMIN_EMAILS`
-  and a second factor (`aal2` in the token), whose id is in `admin_users`. This is what
-  the dashboard uses. A password sign-in to the same account is refused, so there is no
-  password to guess. The second factor counts for `ADMIN_SESSION_SECONDS`, however often
-  the token is refreshed, so a stolen session ends by itself.
+- **A named admin**: a Google sign-in through Supabase, with an email in `ADMIN_EMAILS`,
+  whose id is in `admin_users`. This is what the dashboard uses. A password sign-in to the
+  same account is refused, so there is no password to guess. A sign-in counts for
+  `ADMIN_SESSION_SECONDS`, however often the token is refreshed, so a stolen session ends
+  by itself.
 - **The shared `X-Admin-Key`**: for machines such as the metrics reader. It names
   nobody, so once one named admin exists it can only read.
 
@@ -99,8 +99,8 @@ async def _identify(
             pass
         if admin is None:
             raise await _refuse(redis, key, "not_an_admin")
-        if claims.get("aal") != "aal2" or methods.get("totp", 0) < time.time() - ADMIN_SESSION_SECONDS:
-            raise await _refuse(redis, key, "second_factor_required")
+        if methods["oauth"] < time.time() - ADMIN_SESSION_SECONDS:
+            raise await _refuse(redis, key, "sign_in_expired")
         return Actor(admin.name, admin.role, admin.user_id)
 
     if not settings.admin_api_key:

@@ -322,8 +322,8 @@ silently ignored.
   for installs whose compiled-in `redirect_to` still names this host, and can be
   dropped once those have aged out.
 - `/internal/dashboard/` - the admin dashboard, plain files in `src/web/dashboard/` with no
-  build step. It holds no data and no secret. It signs in with Google and an authenticator
-  code, then calls the admin API as that person. Its CSP allows its own files, this server
+  build step. It holds no data and no secret. It signs in with Google,
+  then calls the admin API as that person. Its CSP allows its own files, this server
   and the Supabase project, and no inline script.
 
 Four decisions worth keeping about the pages for users:
@@ -1399,9 +1399,8 @@ operate  POST /admin/announcements              DELETE /admin/announcements/{id}
 ```
 
 **Who gets in.** A named admin sends a Supabase access token. It must come from a Google
-sign-in (`403 google_required`), for an email in `ADMIN_EMAILS` (`403 email_not_allowed`),
-with a second factor (`aal2`) entered in the last 12 hours
-(`403 second_factor_required`), and the account must be in `admin_users`
+sign-in (`403 google_required`) in the last 12 hours (`403 sign_in_expired`), for an email in
+`ADMIN_EMAILS` (`403 email_not_allowed`), and the account must be in `admin_users`
 (`403 not_an_admin`). An empty `ADMIN_EMAILS` lets no named admin in. The shared
 `X-Admin-Key` still works for scripts. Once a named admin exists the key can only read.
 Every change, and every look at one account or trace, is written to `admin_audit` with the
