@@ -1412,8 +1412,11 @@ to `admin_audit` with the admin's name. Setting it up: `docs/DEPLOY.md` section 
 mistake can be undone. The hourly job then deletes the Supabase user, the rows and the
 files.
 
-Every admin route is limited per client IP. Ten failed attempts from one IP lock that IP
-out (`429`) for 15 minutes, and the key is compared in constant time. In production
+Every admin route is limited to 60 requests a minute per client IP (`429 too_many_requests`).
+Ten wrong `X-Admin-Key` values from one IP lock that IP out of the key (`429
+too_many_failures`) for 15 minutes, and the key is compared in constant time. A Cloudflare
+sign-in is never locked out and its refusals do not count, because its token is signed and
+cannot be guessed. In production
 Caddy answers `404` on the API's address for every `/internal/*` path except
 `/internal/healthz`. The dashboard and `/internal/v1/*` are reached from outside only through
 a Cloudflare tunnel with Access in front, and `X-Admin-Key` is dropped on that path.

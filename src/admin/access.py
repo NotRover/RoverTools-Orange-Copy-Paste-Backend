@@ -61,6 +61,11 @@ def _failure_key(ip: str) -> str:
     return f"adminfail:{ip}"
 
 
+def _refused(detail: str) -> HTTPException:
+    logger.warning("admin access refused", extra={"fields": {"reason": detail}})
+    return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+
 async def _refuse(redis: Redis, key: str, detail: str) -> HTTPException:
     try:
         pipe = redis.pipeline(transaction=False)
@@ -69,32 +74,32 @@ async def _refuse(redis: Redis, key: str, detail: str) -> HTTPException:
         await pipe.execute()
     except RedisError as exc:
         logger.warning("could not record a failed admin attempt: %s", exc)
-    logger.warning("admin access refused", extra={"fields": {"reason": detail}})
-    return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+    return _refused(detail)
 
 
 async def _identify(request: Request, x_admin_key: str | None, db: AsyncSession, redis: Redis) -> Actor:
     if limiter.enabled and not limiter.limiter.hit(_admin_limit, "admin", client_ip(request)):
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Rate limit exceeded")
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="too_many_requests")
+    # A Cloudflare sign-in cannot be guessed (its token is signed), so it is never locked out
+    # and its refusals do not count. Only the shared key can be guessed.
+    assertion = request.headers.get("cf-access-jwt-assertion")
+    if assertion:
+        email = await cloudflare.verified_email(assertion)
+        if email is None:
+            raise _refused("access_required")
+        if email not in settings.admin_email_list:
+            raise _refused("email_not_allowed")
+        uid = admin_id(email)
+        row = await db.get(AdminUser, uid)
+        return Actor(row.name if row else email, row.role if row else "operate", uid)
+
     key = _failure_key(client_ip(request))
     try:
         failures = int(await redis.get(key) or 0)
     except (RedisError, ValueError):
         failures = 0  # the counter is a brake, not the lock; the check still runs
     if failures >= ADMIN_MAX_FAILURES:
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many failed attempts")
-
-    assertion = request.headers.get("cf-access-jwt-assertion")
-    if assertion:
-        email = await cloudflare.verified_email(assertion)
-        if email is None:
-            raise await _refuse(redis, key, "access_required")
-        if email not in settings.admin_email_list:
-            raise await _refuse(redis, key, "email_not_allowed")
-        uid = admin_id(email)
-        row = await db.get(AdminUser, uid)
-        return Actor(row.name if row else email, row.role if row else "operate", uid)
-
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="too_many_failures")
     if not settings.admin_api_key:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

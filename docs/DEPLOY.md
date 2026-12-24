@@ -1135,7 +1135,8 @@ not open the dashboard:
 2. The email in it is in `ADMIN_EMAILS`. Everyone there may do everything, unless the
    **Admins** screen gives them a smaller role.
 
-Ten refused tries lock an address out for 15 minutes. Caddy removes the shared admin key, so
+Ten wrong admin keys lock an address out of the key for 15 minutes. A Cloudflare sign-in is
+never locked out, since its token cannot be guessed. Caddy removes the shared admin key, so
 that key only works on the box, and it can only read.
 
 **Put the dashboard behind Cloudflare.** Any domain on your Cloudflare account works. The API

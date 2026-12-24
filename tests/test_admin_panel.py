@@ -128,10 +128,12 @@ async def test_an_empty_email_list_lets_nobody_in(client, db, monkeypatch):
     assert (r.status_code, r.json()["detail"]) == (403, "email_not_allowed")
 
 
-async def test_guessing_locks_the_address_out(client, db):
-    good, bad = await _admin(db, "view"), {"X-Admin-Key": "a guess"}
+async def test_guessing_the_key_locks_the_address_out_but_not_a_real_sign_in(client, db):
+    bad, stranger = {"X-Admin-Key": "a guess"}, _access("stranger@example.com")
+    assert [(await client.get(f"{A}/me", headers=stranger)).status_code for _ in range(12)] == [403] * 12
     assert [(await client.get(f"{A}/me", headers=bad)).status_code for _ in range(11)] == [403] * 10 + [429]
-    assert (await client.get(f"{A}/me", headers=good)).status_code == 429
+    assert (await client.get(f"{A}/me", headers=KEY)).status_code == 429
+    assert (await client.get(f"{A}/me", headers=await _admin(db, "view"))).status_code == 200
 
 
 async def test_the_shared_key_only_reads_once_access_is_set_up(client, db, auth_headers):

@@ -15,6 +15,7 @@ const SENTENCES = {
   access_unreachable: "The server could not reach Cloudflare to check your sign-in. Try again in a minute.",
   email_not_allowed: "Your email is not in ADMIN_EMAILS in .env on the server.",
   role_too_low: "Your role does not allow this.",
+  too_many_requests: "More than 60 requests in a minute. Wait a minute, then try again.",
   docker_not_set_up: "Container details are off on this server. Set DOCKER_API_URL to turn them on.",
   docker_unreachable: "Docker did not answer. Check that the dockerproxy container is running.",
   server_stats_unavailable: "Server figures need Linux, so there are none here.",
@@ -35,7 +36,6 @@ async function read(response) {
   // FastAPI lists every field it refused.
   if (Array.isArray(detail)) detail = detail.map((d) => `${d.loc.at(-1)}: ${d.msg}`).join(". ");
   let message = SENTENCES[detail] ?? detail ?? `The server answered ${response.status}.`;
-  if (response.status === 429) message = "Too many requests. Wait a minute, or 15 minutes after refused ones.";
   throw new ApiError(response.status, detail, message);
 }
 
