@@ -10,8 +10,8 @@ description is here, and a client doc that disagrees is wrong.
 who-may-do-what (root `docs/permissions.md`), cross-component invariants (root
 `docs/architecture.md`). Link to those rather than restating them - one fact, one home.
 
-**Names:** what this file calls a **group** is `space` in every route, table, event and
-field. See the root `docs/architecture.md`, "Names in the app and in code".
+**Names:** a **group** is `group` in every route, table, event and field; before 3.0.0 it
+was `space`. See the root `docs/architecture.md`, "Names in the app and in code".
 
 ---
 
@@ -113,7 +113,7 @@ src/
 │   ├── service.py
 │   ├── models.py
 │   └── schemas_v1.py
-├── spaces/                     # Groups, invites, and group-key distribution
+├── groups/                     # Groups, invites, and group-key distribution
 │   ├── router_v1.py
 │   ├── service.py
 │   ├── invites.py              # What an invite is and how it ends
@@ -211,10 +211,10 @@ Owns `sync_entries` (clipboard + notes) and per-device `sync_cursors`.
 - Delta pull since a cursor, covering the caller's own entries **plus** anything
   shared into a group they belong to (subject to that membership's history floor).
 - Publishes `sync:entry` to Redis after a write - once to the author's `user:` channel
-  and once to each `space:` channel named in the entry's `space_ids`. There is no
+  and once to each `group:` channel named in the entry's `group_ids`. There is no
   `sync:delete`: a tombstone is a normal `sync:entry` with `deleted_at` set.
 - Carries two server-visible routing/key columns it never interprets:
-  `space_ids` (fan-out targets) and `wrapped_keys` (the per-entry CEK envelope, [section 7.2](#72-content-encryption---the-per-entry-cek-envelope)).
+  `group_ids` (fan-out targets) and `wrapped_keys` (the per-entry CEK envelope, [section 7.2](#72-content-encryption---the-per-entry-cek-envelope)).
 
 ### 2.3 Settings (`src/user_settings/`)
 
@@ -256,7 +256,7 @@ Brokers direct-to-object-store uploads.
 sums `blobs` rows `WHERE user_id = <caller> AND confirmed`. Only `request-upload`
 creates a row, and only for the uploader. Receiving a shared image creates no row.
 `download-url` hands the reader a presigned GET on the *owner's* key
-(`{owner_id}/{hex}`), after `_shares_space_with_blob` confirms that a live entry
+(`{owner_id}/{hex}`), after `_shares_group_with_blob` confirms that a live entry
 **written by the blob's owner** carries it into a group the reader belongs to. A row
 another account wrote naming the key does not count, and push refuses to write one
 (`invalid_blob`, section 5.2). Everyone else gets 404 rather than 403, so the key's
@@ -267,7 +267,7 @@ member.** `release_blob` marks the blob unconfirmed, so quota stops counting it
 immediately. The hourly orphan sweep then deletes the object, and any member who had
 not already fetched it gets a 404.
 
-### 2.5 Groups (`src/spaces/`)
+### 2.5 Groups (`src/groups/`)
 
 A **group** is the single sharing primitive: a named, persistent, realtime room whose
 entries are encrypted under a Group Key the server never sees. There is no group *type*,
@@ -336,7 +336,7 @@ Four decisions worth keeping about the pages for users:
   with it. A URL a person clicks in an email cannot be re-versioned without breaking
   every link already sent.
 - **No database call.** `/join` validates the code's shape only
-  (`spaces.service.normalize_invite_code`). The page must paint on the first
+  (`groups.service.normalize_invite_code`). The page must paint on the first
   response, with nothing to wait on. A lookup would also confirm to anyone
   whether a given code exists.
 - **CSP carve-out.** The global header is
@@ -460,7 +460,7 @@ CREATE TABLE sync_entries (
     server_ts          BIGINT NOT NULL,    -- server-assigned; the sync cursor
     deleted_at         BIGINT,             -- tombstone (NULL = alive)
     pinned             BOOLEAN NOT NULL DEFAULT false,
-    space_ids          UUID[] NOT NULL DEFAULT '{}',   -- server-visible; the fan-out targets
+    group_ids          UUID[] NOT NULL DEFAULT '{}',   -- server-visible; the fan-out targets
     wrapped_keys       TEXT NOT NULL DEFAULT '{}',     -- CEK envelope; opaque JSON map (section 7.2)
     blob_key           TEXT,               -- object key; NULL for text
     blob_size          BIGINT,
@@ -468,19 +468,19 @@ CREATE TABLE sync_entries (
     format             SMALLINT NOT NULL DEFAULT 2,    -- 3 = signed (section 7.6), 0025
     version            BIGINT NOT NULL DEFAULT 0,      -- format 3: from inside the record
     record             TEXT,               -- format 3: base64 signed record or tombstone
-    shares             JSONB NOT NULL DEFAULT '{}',    -- format 3: { space_id: signed share }
+    shares             JSONB NOT NULL DEFAULT '{}',    -- format 3: { group_id: signed share }
     CONSTRAINT uniq_client_entry UNIQUE (user_id, client_id, entry_type)
 );
 CREATE INDEX idx_sync_entries_user_ts ON sync_entries(user_id, server_ts);
 CREATE INDEX idx_sync_entries_device  ON sync_entries(device_id);
-CREATE INDEX idx_sync_entries_spaces  ON sync_entries USING GIN(space_ids);
+CREATE INDEX idx_sync_entries_groups  ON sync_entries USING GIN(group_ids);
 ```
 
-`space_ids` is the only sharing fact the server reads: it decides which `space:`
+`group_ids` is the only sharing fact the server reads: it decides which `group:`
 channels a write fans out to and which memberships can pull the row. `wrapped_keys`
 is stored and echoed verbatim - the server cannot tell one wrap from another, and a
-row whose `space_ids` is empty is a personal entry. A tombstone keeps the
-`space_ids` the entry had, so a delete reaches the same members the entry did. It is
+row whose `group_ids` is empty is a personal entry. A tombstone keeps the
+`group_ids` the entry had, so a delete reaches the same members the entry did. It is
 stored **stripped**, whatever the push carried. The server writes
 `encrypted_content = ''`, sets `encrypted_metadata`, `blob_key` and `blob_size` to NULL,
 and writes `wrapped_keys = '{}'`. A deleted row holds no ciphertext and no key wraps.
@@ -511,10 +511,10 @@ CREATE TABLE user_settings (
 );
 ```
 
-### 4.6 `spaces`
+### 4.6 `groups`
 
 ```sql
-CREATE TABLE spaces (
+CREATE TABLE groups (
     id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     owner_id          UUID NOT NULL,      -- profiles.id
     name              TEXT NOT NULL,
@@ -528,7 +528,7 @@ CREATE TABLE spaces (
     rekey_requested_at BIGINT,   -- set when a departure demands a new key (section 7.4)
     created_at        BIGINT NOT NULL
 );
-CREATE INDEX idx_spaces_owner_id ON spaces(owner_id);
+CREATE INDEX idx_groups_owner_id ON groups(owner_id);
 ```
 
 There is no group *type* and no member cap. Per column:
@@ -537,7 +537,7 @@ There is no group *type* and no member cap. Per column:
   survives being read aloud or retyped. On join the API normalizes case and strips `-` and
   groups; it displays the code as `KX7Q-2M4X`. Anything longer than 8 characters is a
   legacy `token_urlsafe` code, matched case-sensitively.
-- **Redeeming a code does not join the group.** It raises a row in `space_join_requests`
+- **Redeeming a code does not join the group.** It raises a row in `group_join_requests`
   ([section 4.10](#410-space_join_requests)) that somebody already inside must approve, so
   a leaked or forwarded code buys a knock, not a membership. Addressed invites
   ([section 4.9](#49-space_invites)) are unaffected: naming someone by email *is* the
@@ -558,26 +558,26 @@ There is no group *type* and no member cap. Per column:
   that saw an empty wrap while holding keys knew to mint. That took away the only copy a
   member had after a restart, so the flag now carries the request instead.
 
-### 4.7 `space_memberships`
+### 4.7 `group_memberships`
 
 ```sql
-CREATE TABLE space_memberships (
-    space_id           UUID NOT NULL,     -- CASCADE on group delete
+CREATE TABLE group_memberships (
+    group_id           UUID NOT NULL,     -- CASCADE on group delete
     user_id            UUID NOT NULL,
     role               TEXT NOT NULL DEFAULT 'member',  -- 'owner' | 'member'
-    wrapped_space_keys TEXT,      -- JSON array of X25519-wrapped Group Keys, newest first (section 7.4)
+    wrapped_group_keys TEXT,      -- JSON array of X25519-wrapped Group Keys, newest first (section 7.4)
     wrapped_by         UUID,      -- who wrapped it; NULL means the owner did
     history_from_ts    BIGINT,    -- pull floor; NULL = full history
     joined_at          BIGINT NOT NULL,
-    PRIMARY KEY (space_id, user_id)
+    PRIMARY KEY (group_id, user_id)
 );
-CREATE INDEX idx_sm_user ON space_memberships(user_id);
+CREATE INDEX idx_sm_user ON group_memberships(user_id);
 ```
 
 `role` has exactly two values. There is no `share_scope` column: filtering what a
 device sends into a group is a client-side setting the server never learns.
 
-`wrapped_space_keys` is a wrapped **keyring**, not a single key: a JSON array, newest
+`wrapped_group_keys` is a wrapped **keyring**, not a single key: a JSON array, newest
 key first, each element an X25519-wrapped copy for this member. `NULL` is meaningful. It
 is the signal that this member needs a (re)distribution
 ([section 7.4](#74-group-key-distribution-and-rekey)).
@@ -613,7 +613,7 @@ CREATE TABLE blobs (
 
 ---
 
-### 4.9 `space_invites`
+### 4.9 `group_invites`
 
 Addressed counterpart to the bearer `invite_code`: one row per
 (group, invitee email), so an invitation survives the invitee being offline and
@@ -623,30 +623,30 @@ resolve invitees to user ids locally.
 
 ```mermaid
 erDiagram
-    profiles ||--o{ space_invites : "inviter / invitee (resolved)"
-    spaces ||--o{ space_invites : "CASCADE on group delete"
-    spaces ||--o{ space_memberships : ""
-    profiles ||--o{ space_memberships : ""
+    profiles ||--o{ group_invites : "inviter / invitee (resolved)"
+    groups ||--o{ group_invites : "CASCADE on group delete"
+    groups ||--o{ group_memberships : ""
+    profiles ||--o{ group_memberships : ""
     profiles {
         uuid id PK "= Supabase auth.users.id"
         string email "lowercased JWT-claim mirror, nullable"
         text identity_pubkey "base64 X25519"
     }
-    space_invites {
+    group_invites {
         uuid id PK
-        uuid space_id FK
+        uuid group_id FK
         uuid inviter_id
         string invitee_email "lowercased"
         uuid invitee_user_id "NULL until resolved"
         string status "pending | accepted | declined | revoked"
         bigint created_at
         bigint expires_at "judged at read time"
-        text wrapped_space_keys "keyring pre-wrapped for the invitee, nullable"
+        text wrapped_group_keys "keyring pre-wrapped for the invitee, nullable"
     }
-    space_memberships {
-        uuid space_id PK
+    group_memberships {
+        uuid group_id PK
         uuid user_id PK
-        text wrapped_space_keys "wrapped keyring JSON array, nullable"
+        text wrapped_group_keys "wrapped keyring JSON array, nullable"
         uuid wrapped_by "who wrapped it; NULL = the owner"
         bigint history_from_ts "pull floor, nullable"
     }
@@ -654,29 +654,29 @@ erDiagram
 
 ---
 
-### 4.10 `space_join_requests`
+### 4.10 `group_join_requests`
 
-The anonymous counterpart to `space_invites`. An invite is addressed and starts with
+The anonymous counterpart to `group_invites`. An invite is addressed and starts with
 the inviter. A request starts with the joiner, whom nobody named, so it carries no
 inviter, no invitee email, and nothing to deliver.
-**Why a separate table:** overloading `space_invites` would leave half its columns null
+**Why a separate table:** overloading `group_invites` would leave half its columns null
 on every row and put a discriminator in every query.
 
 ```sql
-CREATE TABLE space_join_requests (
+CREATE TABLE group_join_requests (
     id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    space_id           UUID NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    group_id           UUID NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
     user_id            UUID NOT NULL,      -- profiles.id of whoever pasted the code
     status             TEXT NOT NULL DEFAULT 'pending',  -- pending | approved | declined
-    wrapped_space_keys TEXT,               -- the approver's wrap, handed to the membership
+    wrapped_group_keys TEXT,               -- the approver's wrap, handed to the membership
     wrapped_by         UUID,               -- whose public key opens it
     created_at         BIGINT NOT NULL,
     decided_at         BIGINT,
     decided_by         UUID
 );
-CREATE UNIQUE INDEX ix_join_requests_space_user   ON space_join_requests(space_id, user_id);
-CREATE INDEX        ix_join_requests_space_status ON space_join_requests(space_id, status);
-CREATE INDEX        ix_join_requests_user         ON space_join_requests(user_id);
+CREATE UNIQUE INDEX ix_join_requests_group_user   ON group_join_requests(group_id, user_id);
+CREATE INDEX        ix_join_requests_group_status ON group_join_requests(group_id, status);
+CREATE INDEX        ix_join_requests_user         ON group_join_requests(user_id);
 ```
 
 The unique index is the abuse cap: a leaked code lets strangers knock, and a knock
@@ -688,14 +688,14 @@ One exception: an `approved` row whose membership is gone, because the member le
 afterwards. `request_join` reopens that spent row instead of refusing or duplicating it.
 Refusing would lock the former member out of a code they still hold, with no way back.
 
-The approval writes the wrap into `wrapped_space_keys` in the same call, and
+The approval writes the wrap into `wrapped_group_keys` in the same call, and
 `add_membership` moves it onto the new membership, exactly as an accepted invite does.
 The joiner goes from pending straight to readable.
 **Why:** whoever approves is by definition online and holding the keyring at that
 moment, since they are the one clicking. Joining by code used to be instant and then
 unreadable for as long as it took somebody's app to notice.
 
-### 4.11 `space_comments`
+### 4.11 `group_comments`
 
 One comment written by a member on one entry shared into a group. Scoped to the group,
 not the entry: the same clipboard item can sit in two groups, and a remark meant for one
@@ -704,9 +704,9 @@ route addresses it: by `(client_id, entry_type)`, not by a foreign key. A `sync_
 row is per-account, so there is no single row to point at.
 
 ```sql
-CREATE TABLE space_comments (
+CREATE TABLE group_comments (
     id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    space_id       UUID NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    group_id       UUID NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
     client_id      TEXT NOT NULL,             -- the commented-on entry
     entry_type     VARCHAR(16) NOT NULL,      -- 'clipboard' | 'note'
     author_id      UUID NOT NULL,
@@ -714,8 +714,8 @@ CREATE TABLE space_comments (
     wrapped_key    TEXT NOT NULL,             -- per-comment content key, wrapped under the Group Key
     created_at     BIGINT NOT NULL
 );
-CREATE INDEX ix_space_comments_space_id  ON space_comments(space_id);
-CREATE INDEX ix_space_comments_author_id ON space_comments(author_id);
+CREATE INDEX ix_group_comments_group_id  ON group_comments(group_id);
+CREATE INDEX ix_group_comments_author_id ON group_comments(author_id);
 ```
 
 Encrypted the way entries are: the body is sealed under a random per-comment key, and
@@ -723,7 +723,7 @@ that key is wrapped under the Group Key current at write time. The server stores
 can read neither. A member who joined after a rekey still holds the older key in their
 keyring, so every comment stays readable across rotations.
 
-### 4.12 `space_entry_removals`
+### 4.12 `group_entry_removals`
 
 One row per (group, entry), recording that shared content was withdrawn from a group. A
 device that was offline during the removal learns about it on catch-up, instead of
@@ -733,22 +733,22 @@ drops the entry's wrapped key for this group. Re-sharing and re-removing the sam
 updates the row in place and bumps `server_ts`, rather than accumulating history.
 
 ```sql
-CREATE TABLE space_entry_removals (
+CREATE TABLE group_entry_removals (
     id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    space_id   UUID NOT NULL,
+    group_id   UUID NOT NULL,
     client_id  TEXT NOT NULL,             -- the withdrawn entry, keyed as sync_entries is
     entry_type VARCHAR(16) NOT NULL,      -- 'clipboard' | 'note'
     author_id  UUID NOT NULL,             -- who shared it
     removed_by UUID NOT NULL,             -- who took it down (author or moderator)
     server_ts  BIGINT NOT NULL            -- same clock and meaning as sync_entries.server_ts
 );
-CREATE UNIQUE INDEX ix_space_entry_removals_entry ON space_entry_removals(space_id, client_id, entry_type);
-CREATE INDEX        ix_space_entry_removals_pull  ON space_entry_removals(space_id, server_ts);
+CREATE UNIQUE INDEX ix_group_entry_removals_entry ON group_entry_removals(group_id, client_id, entry_type);
+CREATE INDEX        ix_group_entry_removals_pull  ON group_entry_removals(group_id, server_ts);
 ```
 
 `author_id` and `removed_by` both travel to the client. The placeholder it shows depends
 on whether the author withdrew their own post or somebody moderated it, the same
-distinction the `space:entry_removed` event carries. A device pulls removals and entries
+distinction the `group:entry_removed` event carries. A device pulls removals and entries
 against one cursor. The entry row always carries a newer `server_ts` than any removal
 that preceded it, so applying removals before entries still lands on the right final
 state.
@@ -794,17 +794,17 @@ id to act on. After `expires_at` the row stops being served (null means it never
 | `admin_users` | Named admins: Supabase user id, name, role | 0024 |
 | `admin_audit` | What each admin changed or looked at, with the values before and after | 0024 |
 | `account_keys` | Format 3 keys, pins, settings and marker of an account ([section 7.6](#76-encryption-format-3)) | 0025 |
-| `space_member_lists` | Every signed member list of a group | 0025 |
+| `group_member_lists` | Every signed member list of a group | 0025 |
 
 The action log holds ids, counts, times and codes only. The codes and field names are in
 [`src/tracing/catalogue.json`](../src/tracing/catalogue.json), and the app's copy is
 checked against it by a test. Old rows are deleted after `trace_action_days` and
 `trace_delivery_days`. A database trigger refuses updates and deletes on `admin_audit`.
 
-Format 3 also adds columns to existing tables: `spaces.list_revision` and
-`spaces.key_number`; `ring_wrap`, `ring_key_number` and `approval` on
-`space_memberships` and `space_invites`; `space_entry_removals.removal`; and
-`space_comments.format`.
+Format 3 also adds columns to existing tables: `groups.list_revision` and
+`groups.key_number`; `ring_wrap`, `ring_key_number` and `approval` on
+`group_memberships` and `group_invites`; `group_entry_removals.removal`; and
+`group_comments.format`.
 
 ## 5. API Design
 
@@ -952,7 +952,7 @@ POST   /api/v1/auth/devices/{device_id}/key-wrap   -- X-Umk-Proof
 POST /api/v1/sync/push
      Body: { entries: [{ client_id, entry_type, kind?, encrypted_content,
              encrypted_metadata?, created_at, updated_at, pinned, deleted_at?,
-             blob_key?, blob_size?, space_ids?, wrapped_keys?,
+             blob_key?, blob_size?, group_ids?, wrapped_keys?,
              trace_id?, base_ts?, ms?,
              format?, record?, shares?, removals? }] }
      Returns: { accepted: [{ client_id, server_id, server_ts }],
@@ -973,9 +973,9 @@ POST /api/v1/sync/push
        newer_format                   a format 2 write onto a format 3 row, by an account
                                       that has moved to format 3, or while
                                       accept_v2_writes is off
-       stale_space_key                a share made with a Group Key that was replaced
+       stale_group_key                a share made with a Group Key that was replaced
      At most `max_push_batch` entries per call (422 beyond it, before any work).
-     space_ids  — fan-out targets; default [], at most 32. wrapped_keys — the CEK
+     group_ids  — fan-out targets; default [], at most 32. wrapped_keys — the CEK
      envelope as a JSON string, default "{}", at most 8 KB. Both are stored verbatim
      and never interpreted.
      Field rules (422 on the whole request):
@@ -1002,17 +1002,17 @@ GET  /api/v1/sync/pull?after_ts=<ts>&limit=200&entry_type=all|clipboard|note&max
      removals_incomplete is true when after_ts is older than the removal records kept
      (90 days). Items may have been withdrawn or deleted without a trace since. Pull
      again from 0 and drop every item that was synced and does not come back.
-     Each entry echoes space_ids + wrapped_keys. Rows come from the caller's own
+     Each entry echoes group_ids + wrapped_keys. Rows come from the caller's own
      user_id OR any group they belong to, per-membership history floor applied.
      On a row another account wrote, both are trimmed to the caller's view:
-     space_ids to the groups the caller is in, wrapped_keys to those groups' wraps
+     group_ids to the groups the caller is in, wrapped_keys to those groups' wraps
      (never "personal"). The author's own rows come back whole.
      after_ts is 0 .. 2^63-1 (422 otherwise). A page never ends partway through one
      server_ts (section 6.2), so next_cursor stays a plain integer.
-     removals: [{ space_id, client_id, entry_type, author_id, removed_by, server_ts }]
+     removals: [{ group_id, client_id, entry_type, author_id, removed_by, server_ts }]
      Entries that LEFT one of the caller's groups since their cursor. Same fields
-     as the space:entry_removed event, and for the same reason: apply both through
-     one path. Necessary because a removal strips the group id from space_ids, and
+     as the group:entry_removed event, and for the same reason: apply both through
+     one path. Necessary because a removal strips the group id from group_ids, and
      the entries query matches on exactly that array - so from that moment the row
      is absent rather than changed, and a device that was offline when it happened
      can learn it no other way. Apply removals BEFORE entries: an entry re-shared
@@ -1072,16 +1072,16 @@ Clients collapse the two into one item with the wrong attribution (client
   claiming to be the other.
 - **"Remove from my devices" uses the gap.** A member deletes a *received* entry off their
   own devices, without touching the group, by pushing a tombstone for the received
-  `client_id` with **empty `space_ids`**. That is a self-owned row under the deleter's
+  `client_id` with **empty `group_ids`**. That is a self-owned row under the deleter's
   account that overlaps no group, so the push is accepted and fan-out
   reaches only `user:{deleter}`. The author's row is untouched and every other member
   keeps their copy. The deleter's other devices apply it through a self-hide path in the
   client's merge: they recognise a self-authored, group-less tombstone for an entry they
   hold as received.
-- **Contrast the normal case.** A tombstone for an entry you *own* keeps its `space_ids`,
+- **Contrast the normal case.** A tombstone for an entry you *own* keeps its `group_ids`,
   so the delete reaches the members who received it.
 
-**Only members write into a group.** `space_ids` decides fan-out and who can pull the
+**Only members write into a group.** `group_ids` decides fan-out and who can pull the
 row. The server therefore refuses, as a whole with 422 `not_a_member`, a push that adds
 a group the caller is not a current member of. In format 2 only *added* groups are
 checked: a group already on the row may stay there. That lets an author who has since left or been
@@ -1153,55 +1153,55 @@ GET  /api/v1/blobs/quota                    Returns: { used_bytes, quota_bytes,
 ### 5.5 Groups Routes  (require `X-Device-Id`)
 
 ```
-POST   /api/v1/spaces                    Body: { name, share_history?: true }
-       Returns: 201 { space_id, invite_code }   -- caller becomes owner, full history
-GET    /api/v1/spaces                    Returns: [SpaceOut]   -- every group the caller is in
-GET    /api/v1/spaces/{space_id}         Returns: SpaceOut      -- 403 if not a member
-GET    /api/v1/spaces/my-join-requests   Returns: [{ space_id, space_name, created_at }]
+POST   /api/v1/groups                    Body: { name, share_history?: true }
+       Returns: 201 { group_id, invite_code }   -- caller becomes owner, full history
+GET    /api/v1/groups                    Returns: [GroupOut]   -- every group the caller is in
+GET    /api/v1/groups/{group_id}         Returns: GroupOut      -- 403 if not a member
+GET    /api/v1/groups/my-join-requests   Returns: [{ group_id, group_name, created_at }]
        The caller's own outstanding knocks. A pending request is not a membership, so
-       these groups are absent from GET /spaces and the wait would otherwise be a blank
-       screen. Declared *above* /{space_id}, which takes a UUID and would shadow it
+       these groups are absent from GET /groups and the wait would otherwise be a blank
+       screen. Declared *above* /{group_id}, which takes a UUID and would shadow it
        into a 422.
-POST   /api/v1/spaces/join               Body: { invite_code }
-       → { status: "pending" | "declined", space_name }
+POST   /api/v1/groups/join               Body: { invite_code }
+       → { status: "pending" | "declined", group_name }
        Raises a join request; does not join (section 4.10). The group name is the only
        thing leaked, and the caller needs it to know what they asked for. 410 when the
        code has expired; already a member returns the name and changes nothing;
        knocking twice returns the same pending row rather than stacking one.
-GET    /api/v1/spaces/{space_id}/join-requests
+GET    /api/v1/groups/{group_id}/join-requests
        Returns: [{ id, user_id, display_name, avatar_url, identity_pubkey, created_at }]
        Pending rows only, for a caller who may approve. 403 otherwise.
-POST   /api/v1/spaces/{space_id}/join-requests/{request_id}/approve   -> 204
-       Body: { wrapped_space_keys?: "[...]" } -- same shape as PUT /invites/{id}/key.
+POST   /api/v1/groups/{group_id}/join-requests/{request_id}/approve   -> 204
+       Body: { wrapped_group_keys?: "[...]" } -- same shape as PUT /invites/{id}/key.
        Handed to add_membership, so the joiner can read immediately. 409 if the request
        was already decided.
-POST   /api/v1/spaces/{space_id}/join-requests/{request_id}/decline   -> 204
-PATCH  /api/v1/spaces/{space_id}         Body: { share_history?, members_can_approve?, icon?, color? }
+POST   /api/v1/groups/{group_id}/join-requests/{request_id}/decline   -> 204
+PATCH  /api/v1/groups/{group_id}         Body: { share_history?, members_can_approve?, icon?, color? }
        Owner only. Every field optional and applied independently, so setting one
        cannot clobber another. `icon` and `color` are keys matching
        ^[a-z0-9_]{0,32}$ (else 422); "" clears back to NULL. The server checks the
        shape only: the client owns the sets, and a client that does not know a key
-       shows its automatic pick. A change to either emits `space:updated`.
-DELETE /api/v1/spaces/{space_id}/members/{member_user_id}
+       shows its automatic pick. A change to either emits `group:updated`.
+DELETE /api/v1/groups/{group_id}/members/{member_user_id}
        Owner removes a member, or a member removes themselves. 400 if the target is
        the owner (delete the group instead). Leaving a group you are not in is a 204
        that changes nothing and publishes nothing. Clears the remaining *non-owner* wraps
-       and stamps spaces.rekey_requested_at to ask for a new key (section 7.4).
-DELETE /api/v1/spaces/{space_id}         -- owner only; cascades memberships + invites
-       Ownership is checked before space:deleted is published, so a refused delete
+       and stamps groups.rekey_requested_at to ask for a new key (section 7.4).
+DELETE /api/v1/groups/{group_id}         -- owner only; cascades memberships + invites
+       Ownership is checked before group:deleted is published, so a refused delete
        (403, 404) announces nothing.
-DELETE /api/v1/spaces/{space_id}/entries/{client_id}?entry_type=clipboard   -> 204
+DELETE /api/v1/groups/{group_id}/entries/{client_id}?entry_type=clipboard   -> 204
        Take a shared entry down from a group: the owner (any entry) or the member who
        shared it (their own). Moderation, not deletion - the group id and its wrapped
        key copy are dropped from the entry, and the author keeps their personal copy.
-       Emits space:entry_removed to the group channel. client_id must be a UUID (422);
+       Emits group:entry_removed to the group channel. client_id must be a UUID (422);
        a caller who is not a current member, an unknown group and an entry not in the
        group all get the same 404, so the route reveals nothing about a group the
        caller cannot see. A member removing someone else's entry gets 403.
-POST   /api/v1/spaces/{space_id}/invites Body: { email }   -- owner only; see section 5.6
-POST   /api/v1/spaces/{space_id}/keys    -- any member holding the keyring
-       Body: { wrapped_keyrings: [{ user_id, wrapped_space_keys }], key_fingerprint? }
-       wrapped_space_keys is a JSON array string, 1 .. 16 KB; at most 256 entries in
+POST   /api/v1/groups/{group_id}/invites Body: { email }   -- owner only; see section 5.6
+POST   /api/v1/groups/{group_id}/keys    -- any member holding the keyring
+       Body: { wrapped_keyrings: [{ user_id, wrapped_group_keys }], key_fingerprint? }
+       wrapped_group_keys is a JSON array string, 1 .. 16 KB; at most 256 entries in
        wrapped_keyrings. Stored verbatim on the membership, alongside
        wrapped_by = the caller. The owner may write any row. Anyone else may only fill
        a gap: a row that already holds a wrap, and the owner's row always, is skipped
@@ -1209,24 +1209,24 @@ POST   /api/v1/spaces/{space_id}/keys    -- any member holding the keyring
        stored. If it replaces another key, every other member's wrap and every wrap on
        an invite is dropped first, and rekey_requested_at is cleared. From a member it
        is only compared: if the owner has replaced that key, nothing is written.
-       space:rekey is published only to members actually written.
-POST   /api/v1/spaces/{space_id}/comments   Returns: 201 CommentOut   -- any member
+       group:rekey is published only to members actually written.
+POST   /api/v1/groups/{group_id}/comments   Returns: 201 CommentOut   -- any member
        Body: { client_id, entry_type?: "clipboard", encrypted_body, wrapped_key }
        client_id must be a UUID (422), here and on the GET below.
        Comment on an entry shared into the group. The body arrives encrypted and leaves
        encrypted: stored as given, echoed to the group channel as given. Emits
-       space:comment (action "created").
-GET    /api/v1/spaces/{space_id}/comments?client_id=...&entry_type=clipboard
+       group:comment (action "created").
+GET    /api/v1/groups/{group_id}/comments?client_id=...&entry_type=clipboard
        Returns: [CommentOut]   -- one entry's thread, oldest first.
-GET    /api/v1/spaces/{space_id}/comments/counts   Returns: [CommentCountOut]
+GET    /api/v1/groups/{group_id}/comments/counts   Returns: [CommentCountOut]
        Comment tallies for every commented-on entry in the group, so a feed draws all
        its chips in one request. Each row: { client_id, entry_type, count, latest_at }.
-DELETE /api/v1/spaces/{space_id}/comments/{comment_id}   -> 204
-       The comment's author, or the group owner as moderator. Emits space:comment
+DELETE /api/v1/groups/{group_id}/comments/{comment_id}   -> 204
+       The comment's author, or the group owner as moderator. Emits group:comment
        (action "deleted").
 ```
 
-`SpaceOut`:
+`GroupOut`:
 
 ```jsonc
 {
@@ -1241,10 +1241,10 @@ DELETE /api/v1/spaces/{space_id}/comments/{comment_id}   -> 204
     "user_id": "...", "display_name": "...", "avatar_url": null,
     "role": "owner|member", "joined_at": 1234567,
     "identity_pubkey": "base64 X25519 | null",  // null until that member registers keys
-    "has_space_key": true,                      // holds a keyring? presence only, never the bytes
+    "has_group_key": true,                      // holds a keyring? presence only, never the bytes
     "online": true                              // any device connected; a hint, see below
   }],
-  "my_wrapped_space_keys": "[\"...\",\"...\"] | null",  // only ever the caller's own keyring
+  "my_wrapped_group_keys": "[\"...\",\"...\"] | null",  // only ever the caller's own keyring
   "my_wrapped_by": "uuid | null",         // whose public key opens it; null = the owner
   "key_fingerprint": "base64 | null",     // what a received keyring is checked against
   "rekey_requested_at": 1234567           // non-null = this group is waiting for a new key
@@ -1264,9 +1264,9 @@ anyone else.
 | Field | Role |
 |-------|------|
 | `identity_pubkey` | What a distributor wraps for. |
-| `has_space_key` | Lets a distributor wrap only for members who need one. Without it, every reconcile would re-distribute to everybody, the server would echo that back as `space:rekey`, and clients would loop. |
-| `my_wrapped_space_keys` | The restart recovery path: Group Keys live in client memory only, and `space:rekey` is fire-and-forget. |
-| `my_wrapped_by` | Whose public key opens `my_wrapped_space_keys`. |
+| `has_group_key` | Lets a distributor wrap only for members who need one. Without it, every reconcile would re-distribute to everybody, the server would echo that back as `group:rekey`, and clients would loop. |
+| `my_wrapped_group_keys` | The restart recovery path: Group Keys live in client memory only, and `group:rekey` is fire-and-forget. |
+| `my_wrapped_by` | Whose public key opens `my_wrapped_group_keys`. |
 | `key_fingerprint` | What the recipient checks the unwrapped ring against. |
 | `rekey_requested_at` | The request for a new key. |
 
@@ -1279,7 +1279,7 @@ to anybody who could not act on it anyway.
 
 ```jsonc
 {
-  "id": "...", "space_id": "...",
+  "id": "...", "group_id": "...",
   "client_id": "...", "entry_type": "clipboard|note",  // the entry the comment hangs on
   "author_id": "...",
   "encrypted_body": "...",   // ciphertext; the server never sees the text or the mentions
@@ -1300,10 +1300,10 @@ Lifecycle: `pending -> accepted | declined` (invitee) `| revoked` (inviter);
 expiry (72 h) is judged at read/accept time, no sweeper.
 
 ```
-POST   /api/v1/spaces/{id}/invites   Body: { email }   -- owner only, requires X-Device-Id
-       Returns: 201 { id, space_id, space_name, inviter_id, inviter_name,
+POST   /api/v1/groups/{id}/invites   Body: { email }   -- owner only, requires X-Device-Id
+       Returns: 201 { id, group_id, group_name, inviter_id, inviter_name,
                       invitee_email, status, created_at, expires_at,
-                      invitee_identity_pubkey, invitee_user_id, has_space_key }
+                      invitee_identity_pubkey, invitee_user_id, has_group_key }
        The last three are returned to the inviter only, so it can pre-wrap the keyring;
        the copy published to the invitee omits them. invitee_user_id is for format 3 and
        is null until the invitee has a format 3 identity.
@@ -1325,7 +1325,7 @@ POST   /api/v1/invites/{id}/accept   Joins the group immediately -- no approval 
                                      email_verified: false
 POST   /api/v1/invites/{id}/decline
 DELETE /api/v1/invites/{id}          -- inviter revokes a pending invite; needs X-Device-Id
-PUT    /api/v1/invites/{id}/key      Body: { wrapped_space_keys }  -- inviter only, pending only
+PUT    /api/v1/invites/{id}/key      Body: { wrapped_group_keys }  -- inviter only, pending only
        Attaches the keyring wrapped for invitee_identity_pubkey. Accept moves it onto
        the new membership (wrapped_by = the inviter) and clears it from the invite, so
        the member can read the group the moment they join with nobody else online.
@@ -1348,8 +1348,8 @@ sequenceDiagram
     participant R as Redis pub/sub
     participant I as Invitee client
 
-    O->>API: POST /spaces/{id}/invites {email}
-    API->>API: upsert space_invites (pending, 72h TTL)
+    O->>API: POST /groups/{id}/invites {email}
+    API->>API: upsert group_invites (pending, 72h TTL)
     alt email matches a profile
         API->>R: user:{invitee} invite:received
         R-->>I: badge + accept/decline banner
@@ -1357,7 +1357,7 @@ sequenceDiagram
     API--)I: invite email, no code or link (best-effort)
     I->>API: POST /invites/{id}/accept
     API->>API: add membership (history floor), status=accepted
-    API->>R: space:{id} + user:{invitee} space:membership_changed
+    API->>R: group:{id} + user:{invitee} group:membership_changed
     API->>R: user:{inviter} invite:updated
     R-->>O: wrap Group Key for new member (section 7.4)
 ```
@@ -1461,9 +1461,9 @@ Close codes:
 A socket is closed with `4401` when its token's `exp` passes, so a long-lived socket
 never outlives its credential; the client reconnects with a fresh token.
 
-The connection is subscribed to `user:<user_id>` and every `space:<space_id>` the
+The connection is subscribed to `user:<user_id>` and every `group:<group_id>` the
 user belongs to. The server resolves the channel set at connect. It re-resolves it
-whenever a `space:membership_changed` for that user passes down their own channel, on
+whenever a `group:membership_changed` for that user passes down their own channel, on
 every replica, for every socket that user has open. A client may also ask, with
 `resubscribe` (below), but nothing depends on it doing so. A socket that joined or
 created a group mid-connection is moved onto its channel either way.
@@ -1475,37 +1475,37 @@ created a group mid-connection is moved onto its channel either way.
 { "event": "device:online",  "payload": { "device_id": "..." } }   // user: channel; own devices
 { "event": "device:offline", "payload": { "device_id": "..." } }
 { "event": "device:revoked", "payload": { "device_id": "..." } }   // user: channel; the named device signs out, then its sockets are closed with 4401
-{ "event": "user:presence",  "payload": { "user_id": "...", "online": true } }   // space: channels
-{ "event": "space:entry_removed", "payload": { "space_id": "...", "client_id": "...", "entry_type": "clipboard|note", "author_id": "...", "removed_by": "...", "trace_id": "...", "removal": "<signed, format 3>" } }
-{ "event": "space:membership_changed", "payload": { "space_id": "...", "action": "joined|left|deleted", "user_id": "..." } }
-{ "event": "space:rekey",  "payload": { "space_id": "...", "wrapped_space_keys": "[...]" } }
-{ "event": "space:join_requested", "payload": { "space_id": "...", "request_id": "...", "user_id": "..." } }
-{ "event": "space:join_decided",   "payload": { "space_id": "...", "status": "approved|declined" } }
-{ "event": "space:comment",        "payload": { "space_id": "...", "action": "created", "id": "...", "client_id": "...", "entry_type": "clipboard|note", "author_id": "...", "encrypted_body": "...", "wrapped_key": "...", "created_at": 1234567 } }   // action "deleted" carries { space_id, action, id, client_id, entry_type, author_id, deleted_by }
-{ "event": "space:history_opened", "payload": { "space_id": "..." } }   // space: channel; owner opened the back catalogue, go re-pull older rows
-{ "event": "space:updated",        "payload": { "space_id": "..." } }   // space: channel; owner changed the icon or colour, re-read the group
+{ "event": "user:presence",  "payload": { "user_id": "...", "online": true } }   // group: channels
+{ "event": "group:entry_removed", "payload": { "group_id": "...", "client_id": "...", "entry_type": "clipboard|note", "author_id": "...", "removed_by": "...", "trace_id": "...", "removal": "<signed, format 3>" } }
+{ "event": "group:membership_changed", "payload": { "group_id": "...", "action": "joined|left|deleted", "user_id": "..." } }
+{ "event": "group:rekey",  "payload": { "group_id": "...", "wrapped_group_keys": "[...]" } }
+{ "event": "group:join_requested", "payload": { "group_id": "...", "request_id": "...", "user_id": "..." } }
+{ "event": "group:join_decided",   "payload": { "group_id": "...", "status": "approved|declined" } }
+{ "event": "group:comment",        "payload": { "group_id": "...", "action": "created", "id": "...", "client_id": "...", "entry_type": "clipboard|note", "author_id": "...", "encrypted_body": "...", "wrapped_key": "...", "created_at": 1234567 } }   // action "deleted" carries { group_id, action, id, client_id, entry_type, author_id, deleted_by }
+{ "event": "group:history_opened", "payload": { "group_id": "..." } }   // group: channel; owner opened the back catalogue, go re-pull older rows
+{ "event": "group:updated",        "payload": { "group_id": "..." } }   // group: channel; owner changed the icon or colour, re-read the group
 { "event": "announcement:new",     "payload": { "id": "...", "kind": "...", "title": "...", "body": "...", "data": {}, "created_at": 1234567, "expires_at": 1234567 } }   // one user's channel or broadcast
 { "event": "invite:received",      "payload": { ...InviteOut } }
-{ "event": "invite:updated",       "payload": { "invite_id": "...", "status": "accepted|declined|revoked", "space_id": "..." } }
+{ "event": "invite:updated",       "payload": { "invite_id": "...", "status": "accepted|declined|revoked", "group_id": "..." } }
 { "event": "settings:updated",     "payload": { "updated_at": 1234567 } }
 { "event": "sync:catch_up",        "payload": {} }   // some events were missed; pull after a random 0 to 2 s
 { "event": "config:changed",       "payload": {} }   // settings or limits changed; read GET /account again
 { "event": "account:closed",       "payload": {} }   // suspended or being deleted; stop syncing, keep local history
 { "event": "keys:pins_changed",     "payload": {} }  // own devices; read the pins again
 { "event": "keys:settings_changed", "payload": {} }  // own devices; read the format 3 settings again
-{ "event": "space:chain_changed",  "payload": { "space_id": "...", "revision": 7 } }   // new member list or key wrap; read the chain
+{ "event": "group:chain_changed",  "payload": { "group_id": "...", "revision": 7 } }   // new member list or key wrap; read the chain
 { "event": "ping",         "payload": { "server_ts": 1234567 } }
 ```
 
 Routing rules worth knowing when implementing a client:
 
-- `sync:entry` is published once to `user:{author}` and once per `space:` channel in the
-  entry's `space_ids`. Both carry the same payload, and the **origin device is excluded**
+- `sync:entry` is published once to `user:{author}` and once per `group:` channel in the
+  entry's `group_ids`. Both carry the same payload, and the **origin device is excluded**
   from delivery, so a device never receives its own write back. A socket in a group it
   also authored into can therefore see the same entry twice; dedupe on
   `(client_id, entry_type)`. The payload is trimmed **per socket**, the same view pull
   gives (section 5.2). The author's sockets get the whole row on either channel. Every
-  other socket sees `space_ids` cut to the groups it is in, and `wrapped_keys` cut to
+  other socket sees `group_ids` cut to the groups it is in, and `wrapped_keys` cut to
   those groups' wraps, never `personal`.
 - There is no `sync:delete`. A delete arrives as `sync:entry` with `deleted_at` set.
 - `device:online` / `device:offline` are per-device and go only to the user's own
@@ -1517,7 +1517,7 @@ Routing rules worth knowing when implementing a client:
   **Why every connect:** a socket that dies without a close leaves its presence key
   alive for up to `PRESENCE_TTL`. A client reconnecting inside that window looks like it
   never left, so an edge-triggered publish would say nothing.
-- `space:entry_removed` carries both `author_id` and `removed_by`. `removed_by` is the
+- `group:entry_removed` carries both `author_id` and `removed_by`. `removed_by` is the
   authoritative half: it is the account that acted. `author_id` is advisory. **A client
   must not compute "did the author remove this" from `author_id == removed_by`.** It
   holds one copy and already knows who wrote that copy. Comparing `removed_by` against
@@ -1526,29 +1526,29 @@ Routing rules worth knowing when implementing a client:
   one author, while rows are keyed `(user_id, client_id, entry_type)`. An owner clearing
   every row under one `client_id` may be clearing several authors' rows, and only one of
   them is recorded (the remover's own if present, else the lowest id).
-- `space:entry_removed` is the *fast* path, not the guarantee. The durable record is a
-  `space_entry_removals` row, written in the same transaction that strips the group id
+- `group:entry_removed` is the *fast* path, not the guarantee. The durable record is a
+  `group_entry_removals` row, written in the same transaction that strips the group id
   and returned by `GET /sync/pull` as `removals`. Anyone not connected at the time may
   miss the event, and pub/sub does not buffer for absent subscribers. A member whose
   device was closed learns about the withdrawal from the pull instead, so losing the
   event costs latency, not correctness.
-- `space:membership_changed` is published to the group channel **and** to the affected
+- `group:membership_changed` is published to the group channel **and** to the affected
   user's own channel. The joiner is not on the group channel yet, and a removed member
   may already be off it. Creating a group is the same case with nobody else in it:
-  `POST /spaces` publishes `action: "joined"` to the creator's own channel alone. That
+  `POST /groups` publishes `action: "joined"` to the creator's own channel alone. That
   event puts their open socket on the new group channel. Without it, the channel set
   resolved at connect never grows. The owner would then receive nothing published to
   their own group (entries, comments, removals, presence, or the next membership change)
   until the socket reconnects. `action: "deleted"` is published *before* the row is
   deleted, while the channel still has subscribers.
-- `space:join_requested` goes to the group channel when `members_can_approve` is set,
+- `group:join_requested` goes to the group channel when `members_can_approve` is set,
   and to the owner's own channel when it is not. The fan-out therefore matches who may
-  act on it, rather than being filtered client-side. `space:join_decided` is addressed
+  act on it, rather than being filtered client-side. `group:join_decided` is addressed
   to the requester's own channel: they are not on the group channel, and after a decline
   they never will be.
-- `space:rekey` is addressed to one member's own channel and is fire-and-forget: nothing
+- `group:rekey` is addressed to one member's own channel and is fire-and-forget: nothing
   retries it. A client that was offline recovers the same keyring from
-  `SpaceOut.my_wrapped_space_keys` on its next `GET /spaces`.
+  `GroupOut.my_wrapped_group_keys` on its next `GET /groups`.
 
 **Client -> Server:** `{ "event": "pong" }` / `{ "event": "ack" }` (either refreshes
 the presence TTL), and `{ "event": "resubscribe" }`, which re-resolves the socket's
@@ -1599,14 +1599,14 @@ GET, PUT /api/v1/account/keys/pins     { pins }       409 pins_changed
 GET, PUT /api/v1/account/keys/settings { settings }   409 settings_changed
 POST /api/v1/identities/lookup         { user_ids }   Returns [{ user_id, bundle }]
      An id with no format 3 identity is left out.
-GET  /api/v1/spaces/{id}/chain?after_revision=0
+GET  /api/v1/groups/{id}/chain?after_revision=0
      Returns { lists, next_after, ring_wrap, approvals: [{ user_id, approval }], waiting }
-POST /api/v1/spaces/{id}/chain         { member_list, wraps: [{ user_id, ring_wrap }] }
+POST /api/v1/groups/{id}/chain         { member_list, wraps: [{ user_id, ring_wrap }] }
      Owner only. 409 list_changed | members_changed.
-POST /api/v1/spaces/{id}/wraps         { wraps }      any listed member; fills gaps only
-POST /api/v1/spaces/{id}/entries/{client_id}/remove?entry_type=   { removal }
+POST /api/v1/groups/{id}/wraps         { wraps }      any listed member; fills gaps only
+POST /api/v1/groups/{id}/entries/{client_id}/remove?entry_type=   { removal }
 PUT  /api/v1/invites/{id}/admission    { approval, ring_wrap }    inviter only
-POST /api/v1/spaces/{id}/join-requests/{rid}/approve  also takes admission: { approval, ring_wrap }
+POST /api/v1/groups/{id}/join-requests/{rid}/approve  also takes admission: { approval, ring_wrap }
 ```
 
 ### 5.12 Operating Settings
@@ -1648,16 +1648,16 @@ switch them off.
 
 ```
 Push:  client → POST /sync/push [batch] → upsert (client_id dedup), assign server_ts,
-       publish sync:entry to user:{author} + space:{id} for each space_id
+       publish sync:entry to user:{author} + group:{id} for each group_id
        → { accepted, conflicts }
 Pull:  client → GET /sync/pull?after_ts=<cursor>&limit=200
        server → rows WHERE server_ts > cursor
                 AND ( user_id = me
-                      OR space_ids && ARRAY[<one group I'm in>]        -- one arm per membership,
+                      OR group_ids && ARRAY[<one group I'm in>]        -- one arm per membership,
                          [AND server_ts >= that membership's history_from_ts] )
                 ORDER BY server_ts ASC (+1 for next_cursor)
               + removals WHERE server_ts > cursor
-                AND space_id IN (<groups I'm in>)                      -- same history floor
+                AND group_id IN (<groups I'm in>)                      -- same history floor
                 ORDER BY server_ts ASC (+1 for its own cursor)
                 next_cursor = min(entry cursor, removal cursor)
        repeat until next_cursor = null → POST /sync/cursor
@@ -1743,7 +1743,7 @@ startup/reconnect, queues pushes while offline, and applies WS events as they ar
 
 The invariant: entry payloads reach the server (and Supabase) as **ciphertext only**,
 never as plaintext content, note titles, or labels. The client generates, wraps and
-unwraps all key material. Group *names* are the deliberate exception: `spaces.name` is
+unwraps all key material. Group *names* are the deliberate exception: `groups.name` is
 plaintext. An invitee is shown the group name before they join, and therefore before
 they hold any key that could decrypt it. See [section 7.5](#75-server-visibility) for
 the full visibility list.
@@ -1877,7 +1877,7 @@ encrypted_metadata  = same construction, same CEK
 
 wrapped_keys = {                                    -- JSON map, stored as TEXT
   "personal":   wrap(UMK,          CEK),            -- always present; the author's own copy
-  "<space_id>": wrap(SpaceKey_now, CEK),            -- one per entry in space_ids
+  "<group_id>": wrap(GroupKey_now, CEK),            -- one per entry in group_ids
   ...
 }
 where wrap(k, key) = base64( nonce || AES-256-GCM(key=k, base64(key), aad="key-wrap") )
@@ -1897,18 +1897,19 @@ What the envelope buys:
 **Decrypt path.**
 
 1. Try `wrapped_keys["personal"]` against the UMK.
-2. If that is absent or fails, walk the entry's `space_ids` and trial-decrypt
-   `wrapped_keys[space_id]` against each key in that group's keyring, newest first.
+2. If that is absent or fails, walk the entry's `group_ids` and trial-decrypt
+   `wrapped_keys[group_id]` against each key in that group's keyring, newest first.
 3. If the CEK unwraps under no held key, skip the entry; do not drop it. A later
-   `space:rekey` or `GET /spaces` can make it readable.
+   `group:rekey` or `GET /groups` can make it readable.
 
 An AES-GCM auth failure means "wrong key", so trial decryption is safe, and no key epoch
 or version number has to be carried on the wire.
 
-`encrypted_metadata` encodes `{ groups, pinned, label }` for a clipboard entry and
-`{ title, groups, pinned }` for a note, under the same CEK. `groups` here is the app's
-*local* entry-grouping feature and has nothing to do with sharing. An entry's group
-routing is deliberately *not* in there: the server has to read `space_ids` in the clear
+`encrypted_metadata` encodes `{ labels, pinned, name }` for a clipboard entry and
+`{ title, labels, pinned }` for a note, under the same CEK. Labels are the app's own
+tags on an item and have nothing to do with sharing. Items sealed by app 0.7.1 or older
+still say `groups` and `label` there, and the app reads both. An entry's group
+routing is deliberately *not* in there: the server has to read `group_ids` in the clear
 to fan out at all.
 
 ### 7.3 Multi-Device UMK Sharing (X25519)
@@ -1929,12 +1930,12 @@ wrapped for their identity key:
 
 ```
 shared  = X25519(distributor_identity_priv, member_identity_pubkey)
-wrapped = wrap(shared, SpaceKey)
+wrapped = wrap(shared, GroupKey)
 ```
 
 X25519 is symmetric in the pair, so the recipient derives the same secret from
 `X25519(their_priv, distributor_identity_pubkey)`. That is why
-`SpaceOut.members[].identity_pubkey` carries every member's key, and why `my_wrapped_by`
+`GroupOut.members[].identity_pubkey` carries every member's key, and why `my_wrapped_by`
 says which of them to use (null = the owner). A distributor also wraps for itself, since
 `X25519(priv, own_pub)` is a valid secret. That is how a member recovers its ring after
 a restart.
@@ -1944,42 +1945,42 @@ The rules:
 - **Minting stays owner-only,** so exactly one account decides what the current key is.
 - **Distribution is open to any keyholder, but a non-owner may only fill a gap.** The
   server skips a non-owner's write onto a row that already holds a wrap, and always onto
-  the owner's row. Reconcile only ever wraps for members with `has_space_key = false`.
+  the owner's row. Reconcile only ever wraps for members with `has_group_key = false`.
   Honest clients therefore lose nothing, and a member cannot overwrite someone's working
   ring with a key that is not this group's. Why distribution was widened from owner-only
   to any keyholder is recorded in the website design record.
-- **Verifying a received ring.** The owner writes `spaces.key_fingerprint` when it mints.
+- **Verifying a received ring.** The owner writes `groups.key_fingerprint` when it mints.
   A recipient checks the unwrapped ring against it before adopting it. A mismatch is
   surfaced as an error, not retried, since retrying cannot fix a wrong key. A self-write
   needs no check.
   **Why:** the server stores whatever wrap it is handed and cannot check it. With more
   than one possible writer, a member could hand a newcomer a key that is not this
   group's. The unwrap would succeed, and the victim would silently decrypt nothing.
-- **The keyring.** `space_memberships.wrapped_space_keys` is a JSON *array*, newest key
+- **The keyring.** `group_memberships.wrapped_group_keys` is a JSON *array*, newest key
   first, and every distribution sends the whole ring. Older keys must survive a rekey,
   or entries written under them become permanently unreadable. They exist nowhere but in
   client memory and these wraps.
 
-**Reconcile** runs on login, on WebSocket connect, on `space:rekey`, and after any
-membership change. Every member runs it, for each group it is in, given `GET /spaces`:
+**Reconcile** runs on login, on WebSocket connect, on `group:rekey`, and after any
+membership change. Every member runs it, for each group it is in, given `GET /groups`:
 
-1. Recover the local ring by unwrapping `my_wrapped_space_keys` against the public key
+1. Recover the local ring by unwrapping `my_wrapped_group_keys` against the public key
    `my_wrapped_by` names. Verify it against `key_fingerprint`; on mismatch, refuse and
    report. An empty or absent wrap does **not** clear the in-memory ring.
 2. Only the owner mints. An empty ring means a first key. A non-null
    `rekey_requested_at` while the ring is non-empty means a new key **prepended** to it,
    published with a fresh `key_fingerprint`.
-3. Wrap the full ring for every member with `has_space_key = false` (or for everyone, if a
-   key was just minted) and `POST /spaces/{id}/keys`. Members with no registered
+3. Wrap the full ring for every member with `has_group_key = false` (or for everyone, if a
+   key was just minted) and `POST /groups/{id}/keys`. Members with no registered
    `identity_pubkey` are skipped and retried on the next reconcile.
 
-Distribution only happens while someone lacks keys, so the `space:rekey` events the
+Distribution only happens while someone lacks keys, so the `group:rekey` events the
 server echoes back cannot drive an endless reconcile loop. A member who cannot yet be
 helped is retried on a backoff. Any keyholder coming online is another chance, and in a
 group with more than one person, somebody nearly always is.
 
 **Rekey on departure.** When a member is removed or leaves, the server deletes the
-membership and sets `spaces.rekey_requested_at`. That is the entire server-side
+membership and sets `groups.rekey_requested_at`. That is the entire server-side
 mechanism; the server never sees a key. The owner's next reconcile prepends a fresh key
 and redistributes. Entries pushed from then on wrap their CEK under the new key, which
 the departed member never receives. The new `key_fingerprint` clears the flag.
@@ -2011,24 +2012,24 @@ sequenceDiagram
     participant R as Redis pub/sub
     participant O as Owner client
 
-    J->>API: POST /spaces/join -> a join request, not a membership
-    O->>API: POST .../join-requests/{id}/approve { wrapped_space_keys }
+    J->>API: POST /groups/join -> a join request, not a membership
+    O->>API: POST .../join-requests/{id}/approve { wrapped_group_keys }
     Note over API: approve and accept both arrive carrying a wrap:<br/>moved onto the membership, so the joiner reads at once
-    API->>R: space:{id} + user:{joiner} space:membership_changed
+    API->>R: group:{id} + user:{joiner} group:membership_changed
     R-->>O: membership_changed → reconcile
-    O->>API: GET /spaces  (joiner: has_space_key=false, identity_pubkey)
+    O->>API: GET /groups  (joiner: has_group_key=false, identity_pubkey)
     Note over O: any keyholder, not only the owner<br/>wrapped[] = ring.map(k => wrap(X25519(my_priv, joiner_pub), k))
-    O->>API: POST /spaces/{id}/keys [{user_id, wrapped_space_keys}]
+    O->>API: POST /groups/{id}/keys [{user_id, wrapped_group_keys}]
     API->>API: persist the keyring + wrapped_by on the membership
-    API->>R: user:{joiner} space:rekey
-    R-->>J: space:rekey → unwrap ring, check key_fingerprint, cache in memory
-    Note over J,API: restart: GET /spaces returns my_wrapped_space_keys<br/>+ my_wrapped_by → unwrap the ring again
+    API->>R: user:{joiner} group:rekey
+    R-->>J: group:rekey → unwrap ring, check key_fingerprint, cache in memory
+    Note over J,API: restart: GET /groups returns my_wrapped_group_keys<br/>+ my_wrapped_by → unwrap the ring again
 ```
 
 ### 7.5 Server Visibility
 
 Server sees: entry type/kind, timestamps, `pinned`, blob keys and sizes, which groups
-an entry was shared into (`space_ids`), group membership (which user is in which group),
+an entry was shared into (`group_ids`), group membership (which user is in which group),
 group names, invitee emails, and public keys.
 
 The one plaintext exception is `announcements` ([section 16](#16-announcements)): rows
@@ -2039,7 +2040,7 @@ it, and how long each step took ([section 4.14](#414-settings-plans-admins-and-t
 
 Server never sees: `encrypted_content`, `encrypted_metadata`,
 `user_settings.encrypted_blob`, the UMK, any CEK, or any Group Key. `wrapped_keys` and
-`wrapped_space_keys` pass through as opaque strings. The server stores and echoes them
+`wrapped_group_keys` pass through as opaque strings. The server stores and echoes them
 without parsing, and holds no private key that could open either. Send filters and
 auto-copy live in the encrypted settings blob, so the server cannot tell why a given
 entry was or was not shared.
@@ -2114,7 +2115,7 @@ presence + publish helpers.
 ### 8.1 Fan-out (horizontally scalable)
 
 Each API process keeps an in-memory hub of its **local** sockets and runs one Redis
-`psubscribe("user:*", "space:*", "broadcast:*")` listener. A write publishes an event to
+`psubscribe("user:*", "group:*", "broadcast:*")` listener. A write publishes an event to
 Redis, and every process forwards it to its own local sockets on that channel. No sticky
 sessions; add replicas freely.
 
@@ -2226,7 +2227,7 @@ The jobs:
 - **Account erasure** (hourly) - erase accounts whose `delete_after` has passed.
 - **Action log pruning** (hourly) - delete `sync_actions` and `sync_deliveries` rows past
   their settings.
-- **Removal-record pruning** (hourly) - delete `space_entry_removals` rows older than
+- **Removal-record pruning** (hourly) - delete `group_entry_removals` rows older than
   90 days. A device offline longer than that is told by `removals_incomplete`.
 - **Tombstone pruning** (hourly) - delete a deleted entry's row once every device that
   could hold the entry has a cursor past the deletion. Those are the author's devices and
@@ -2268,10 +2269,10 @@ stored but never enforced. Both were removed rather than kept as configuration.
 
 They are separate concerns on the same pipe, distinguished by one field:
 
-- **Personal sync** - an entry with `space_ids = []`. Reaches only the author's own
+- **Personal sync** - an entry with `group_ids = []`. Reaches only the author's own
   devices, over `user:{uid}`. This is the baseline: everything a client captures syncs
   personally, whether or not any group exists.
-- **A group** - an entry with one or more `space_ids`. Still reaches the author's own
+- **A group** - an entry with one or more `group_ids`. Still reaches the author's own
   devices, *and* every member of each listed group. The same row serves both, because the
   CEK envelope carries a `"personal"` wrap alongside the per-group wraps
   ([section 7.2](#72-content-encryption---the-per-entry-cek-envelope)).
@@ -2282,9 +2283,9 @@ filters, and the server has no view into that decision.
 ### 15.2 Establishing a Group
 
 ```
-Owner   → POST /api/v1/spaces { name, share_history }
-          → { space_id, invite_code }; owner membership with history_from_ts = NULL
-Invitee → POST /api/v1/spaces/join { invite_code }            -- bearer secret path
+Owner   → POST /api/v1/groups { name, share_history }
+          → { group_id, invite_code }; owner membership with history_from_ts = NULL
+Invitee → POST /api/v1/groups/join { invite_code }            -- bearer secret path
           → a join request; an approver posts .../approve with the wrapped ring
        or POST /api/v1/invites/{id}/accept                    -- addressed path (section 5.6)
           → membership added, history floor resolved from share_history at join time
@@ -2298,26 +2299,26 @@ inviter.
 
 ### 15.3 Live Entry Fan-out
 
-A client sends an entry into a group by listing the group in `space_ids`, adding that
+A client sends an entry into a group by listing the group in `group_ids`, adding that
 group's wrap to `wrapped_keys`, and pushing as normal. The server stores the row and
-publishes `sync:entry` to `user:{author}` and to each `space:{id}`. Every member's socket
+publishes `sync:entry` to `user:{author}` and to each `group:{id}`. Every member's socket
 receives it and unwraps the CEK locally. Members who were offline pick the same row up
 on their next `GET /sync/pull` through the group arm ([section 6.2](#62-push--pull)),
 subject to their history floor.
 
 ### 15.4 Leaving, Removal, and Deletion
 
-- `DELETE /spaces/{id}/members/{uid}` - the owner removing a member, or a member removing
-  themselves. Both set `spaces.rekey_requested_at`, which is what drives the rekey
+- `DELETE /groups/{id}/members/{uid}` - the owner removing a member, or a member removing
+  themselves. Both set `groups.rekey_requested_at`, which is what drives the rekey
   ([section 7.4](#74-group-key-distribution-and-rekey)). The owner cannot leave their own
   group.
-- `DELETE /spaces/{id}` - owner only. `space:membership_changed` with `action: "deleted"`
+- `DELETE /groups/{id}` - owner only. `group:membership_changed` with `action: "deleted"`
   is published first, while the channel still has subscribers. Then the row goes, and
   memberships and invites cascade.
 
-Deleting a group does not delete its entries. Rows keep their `space_ids`, but with no
+Deleting a group does not delete its entries. Rows keep their `group_ids`, but with no
 memberships left the group arm of the pull query matches nobody. Clients drop keyrings
-for groups that no longer come back from `GET /spaces`, zeroizing the key bytes. What
+for groups that no longer come back from `GET /groups`, zeroizing the key bytes. What
 members already decrypted stays in their local history. That is a deliberate consequence
 of client-side storage, not a gap to be closed server-side.
 

@@ -19,7 +19,7 @@ approach.
 | Path | What it is |
 |------|------------|
 | `src/main.py` | App composition and router mounting |
-| `src/auth/`, `src/sync/`, `src/spaces/`, `src/blobs/`, `src/keys/`, `src/user_settings/` | Domain modules |
+| `src/auth/`, `src/sync/`, `src/groups/`, `src/blobs/`, `src/keys/`, `src/user_settings/` | Domain modules |
 | `src/realtime.py` | WebSocket endpoint, in-process hub, Redis pub/sub fan-out |
 | `src/version.py` | Single source for API and service versions and route prefixes |
 | `migrations/` | Alembic migrations |
